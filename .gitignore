@@ -5,3 +5,6 @@ build/
 
 # Worklog output
 worklog/
+
+# Pion trace logs
+PION_LOG_TRACE_*.txt
