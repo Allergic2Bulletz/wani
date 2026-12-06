@@ -66,6 +66,17 @@ after ~5s because the background poll kept overwriting it.
       just another row in the normal Ponds list (`pondRow` in `app.js`),
       opened and closed exactly like any joined pond, so there's no
       special-cased navigation left to go wrong.
+- [x] Found while verifying the above with a real headless-browser test
+      (Playwright, since the owner was away): the host never got a live
+      toast for mail sent to its own inbox — `watchPond` subscribes to
+      every *joined* pond's events over the network, but the host's own
+      pond was never subscribed to anything, so its own `NotifyMember`
+      calls had no listener. It still showed up within ~5s via the
+      regular poll (the badge count), just no instant toast. Fixed by
+      having `startHosting` call the now-exported `Host.Subscribe`
+      in-process for the owner's own member ID, forwarding events to the
+      same SSE broker — no network dial needed, same reasoning as the
+      rest of the host-self work.
 
 Remaining UX polish, explicitly deferred (function over form per the owner):
 - [ ] A toast/confirmation for every pond action was added in the first round

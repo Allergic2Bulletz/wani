@@ -80,9 +80,12 @@ func NewHost(p *Pond, serverURL string, events HostEvents) *Host {
 	return &Host{Pond: p, ServerURL: serverURL, Events: events, subs: make(map[string][]chan protocol.PondEvent)}
 }
 
-// subscribe registers a channel to receive events pushed to memberID, and
-// returns an unsubscribe function to call when the events connection ends.
-func (h *Host) subscribe(memberID string) (ch chan protocol.PondEvent, unsubscribe func()) {
+// Subscribe registers a channel to receive events pushed to memberID, and
+// returns an unsubscribe function to call when the caller is done watching
+// — the network "events" handler uses this for a remote member's stream,
+// and a GUI hosting its own pond can call it directly in-process to watch
+// its own mail room without dialing itself over the network.
+func (h *Host) Subscribe(memberID string) (ch chan protocol.PondEvent, unsubscribe func()) {
 	ch = make(chan protocol.PondEvent, 8)
 	h.subsMu.Lock()
 	h.subs[memberID] = append(h.subs[memberID], ch)
@@ -500,7 +503,7 @@ func (h *Host) handleInboxDecline(memberID string, req protocol.PondRequest) pro
 // handleEvents keeps stream open, writing a JSON line for every event
 // pushed to memberID, until the member disconnects or ctx is canceled.
 func (h *Host) handleEvents(ctx context.Context, stream *quic.Stream, memberID string) {
-	ch, unsubscribe := h.subscribe(memberID)
+	ch, unsubscribe := h.Subscribe(memberID)
 	defer unsubscribe()
 
 	enc := json.NewEncoder(stream)

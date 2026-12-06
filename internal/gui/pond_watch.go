@@ -3,7 +3,9 @@ package gui
 import (
 	"time"
 
+	"github.com/Allergic2Bulletz/wani/internal/appdata"
 	"github.com/Allergic2Bulletz/wani/internal/client"
+	"github.com/Allergic2Bulletz/wani/internal/identity"
 	"github.com/Allergic2Bulletz/wani/internal/pond"
 	"github.com/Allergic2Bulletz/wani/internal/protocol"
 )
@@ -36,6 +38,37 @@ func (s *Server) startHosting(p *pond.Pond) {
 	s.hostMu.Unlock()
 
 	go host.Run(s.bgCtx) //nolint:errcheck // runs until bgCtx is canceled on Stop
+
+	// Subscribe to the host's own mail-room events in-process, the same
+	// way watchPond does for a joined pond over the network — otherwise
+	// the host never gets a live toast for its own incoming mail, only
+	// finding out on the next poll of its Ponds-tab row (still correct,
+	// just slower by up to ~5s).
+	owner, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(s.opts.DataDir))
+	if err != nil {
+		return
+	}
+	ownerID := owner.Fingerprint()
+	ch, unsubscribe := host.Subscribe(ownerID)
+	go func() {
+		defer unsubscribe()
+		for {
+			select {
+			case <-s.bgCtx.Done():
+				return
+			case ev := <-ch:
+				if ev.Type != protocol.PondEventInbox || ev.File == nil {
+					continue
+				}
+				s.broker.publish(map[string]any{
+					"type":    "pond_inbox",
+					"pond_id": p.ID(),
+					"name":    ev.File.Name,
+					"from":    ev.File.UploaderName,
+				})
+			}
+		}
+	}()
 }
 
 // watchAllJoinedPonds starts a background watch loop for every pond this
