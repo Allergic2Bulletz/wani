@@ -5,6 +5,9 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -96,9 +99,25 @@ func (h *Host) runOnce(ctx context.Context) error {
 	}
 	h.Events.status(fmt.Sprintf("Registered pond %s — online", h.Pond.ID()))
 
+	// ReadPondIncoming blocks on a plain network read with no awareness of
+	// ctx — cancelling ctx alone wouldn't unblock it. Watch for cancellation
+	// ourselves and force the connection closed, which does unblock it.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			sc.Close()
+		case <-done:
+		}
+	}()
+
 	for {
 		sessionCode, kind, nameplate, err := sc.ReadPondIncoming()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("control connection: %w", err)
 		}
 		go h.handleIncoming(ctx, sessionCode, kind, nameplate)
@@ -291,16 +310,32 @@ func (h *Host) handleMemberReconnect(ctx context.Context, sc *client.SignalingCl
 	if err := json.NewDecoder(stream).Decode(&req); err != nil {
 		return fmt.Errorf("decode request: %w", err)
 	}
-	if req.Op != protocol.PondOpHello {
-		enc := json.NewEncoder(stream)
-		_ = enc.Encode(protocol.PondHelloResponse{OK: false, Error: "expected hello op"})
-		return fmt.Errorf("unexpected op %q for member mode", req.Op)
+
+	switch req.Op {
+	case protocol.PondOpHello:
+		if err := json.NewEncoder(stream).Encode(h.handleHello(memberID)); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	case protocol.PondOpFilesList:
+		if err := json.NewEncoder(stream).Encode(h.handleFilesList(memberID, req)); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	case protocol.PondOpUpload:
+		if err := h.handleUpload(stream, memberID, req); err != nil {
+			return fmt.Errorf("upload: %w", err)
+		}
+	case protocol.PondOpDownload:
+		if err := h.handleDownload(stream, memberID, req); err != nil {
+			return fmt.Errorf("download: %w", err)
+		}
+	case protocol.PondOpDelete:
+		if err := json.NewEncoder(stream).Encode(h.handleDelete(memberID, req)); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	default:
+		return fmt.Errorf("unknown op %q for member mode", req.Op)
 	}
 
-	resp := h.handleHello(memberID)
-	if err := json.NewEncoder(stream).Encode(resp); err != nil {
-		return fmt.Errorf("encode response: %w", err)
-	}
 	waitForPeerClose(ctx, quicConn)
 	return nil
 }
@@ -318,4 +353,160 @@ func (h *Host) handleHello(memberID string) protocol.PondHelloResponse {
 		Settings:    h.Pond.Settings,
 		InboxCount:  0, // mail room isn't implemented until M4
 	}
+}
+
+func (h *Host) handleFilesList(memberID string, req protocol.PondRequest) protocol.PondFilesListResponse {
+	member, err := h.Pond.Store.GetMember(memberID)
+	if err != nil || member == nil {
+		return protocol.PondFilesListResponse{OK: false, Error: "unknown member"}
+	}
+	space := req.Space
+	if space == "" {
+		space = SpaceShared
+	}
+	if !canRead(h.Pond.Settings, space, *member) {
+		return protocol.PondFilesListResponse{OK: false, Error: "not permitted"}
+	}
+
+	files, err := h.Pond.Store.ListFiles(space)
+	if err != nil {
+		return protocol.PondFilesListResponse{OK: false, Error: "internal error"}
+	}
+	infos := make([]protocol.PondFileInfo, 0, len(files))
+	for _, f := range files {
+		uploaderName := f.UploaderID
+		if uploader, err := h.Pond.Store.GetMember(f.UploaderID); err == nil && uploader != nil {
+			uploaderName = uploader.DisplayName
+		}
+		infos = append(infos, protocol.PondFileInfo{
+			ID:           f.FileID,
+			Name:         f.Name,
+			Size:         f.Size,
+			UploaderName: uploaderName,
+			CreatedAt:    f.CreatedAt.Unix(),
+		})
+	}
+	return protocol.PondFilesListResponse{OK: true, Files: infos}
+}
+
+// handleUpload checks permissions and the storage cap, acks before any
+// bytes move (per the MVP plan: exceeding the cap must be rejected before
+// data moves), then receives and verifies the blob.
+func (h *Host) handleUpload(stream *quic.Stream, memberID string, req protocol.PondRequest) error {
+	ack := func(ok bool, errMsg string) error {
+		return json.NewEncoder(stream).Encode(protocol.PondUploadAck{OK: ok, Error: errMsg})
+	}
+
+	member, err := h.Pond.Store.GetMember(memberID)
+	if err != nil || member == nil {
+		return ack(false, "unknown member")
+	}
+	if !canWrite(h.Pond.Settings, SpaceShared, *member) {
+		return ack(false, "shared folder is disabled")
+	}
+	name, err := sanitizeFileName(req.Name)
+	if err != nil {
+		return ack(false, "invalid file name")
+	}
+	if req.Size < 0 {
+		return ack(false, "invalid size")
+	}
+	used, err := h.Pond.Store.TotalStorageUsed()
+	if err != nil {
+		return ack(false, "internal error")
+	}
+	if used+req.Size > h.Pond.Settings.StorageCapBytes {
+		return ack(false, "storage cap exceeded")
+	}
+
+	if err := ack(true, ""); err != nil {
+		return fmt.Errorf("send ack: %w", err)
+	}
+
+	fileID, err := newFileID()
+	if err != nil {
+		return fmt.Errorf("file id: %w", err)
+	}
+	if err := receiveBlob(h.Pond.BlobsDir(), fileID, req.Size, req.XXHash, stream); err != nil {
+		_ = json.NewEncoder(stream).Encode(protocol.PondUploadResult{OK: false, Error: "upload failed: " + err.Error()})
+		return fmt.Errorf("receive blob: %w", err)
+	}
+
+	now := time.Now()
+	if err := h.Pond.Store.AddFile(File{
+		FileID:     fileID,
+		Space:      SpaceShared,
+		Name:       name,
+		Size:       req.Size,
+		XXHash:     req.XXHash,
+		UploaderID: memberID,
+		CreatedAt:  now,
+		ExpiresAt:  now,
+		State:      "stored",
+	}); err != nil {
+		return fmt.Errorf("record file: %w", err)
+	}
+
+	return json.NewEncoder(stream).Encode(protocol.PondUploadResult{OK: true, FileID: fileID})
+}
+
+func (h *Host) handleDownload(stream *quic.Stream, memberID string, req protocol.PondRequest) error {
+	ack := func(resp protocol.PondDownloadAck) error {
+		return json.NewEncoder(stream).Encode(resp)
+	}
+
+	member, err := h.Pond.Store.GetMember(memberID)
+	if err != nil || member == nil {
+		return ack(protocol.PondDownloadAck{OK: false, Error: "unknown member"})
+	}
+	f, err := h.Pond.Store.GetFile(req.FileID)
+	if err != nil {
+		return ack(protocol.PondDownloadAck{OK: false, Error: "internal error"})
+	}
+	if f == nil {
+		return ack(protocol.PondDownloadAck{OK: false, Error: "file not found"})
+	}
+	if !canRead(h.Pond.Settings, f.Space, *member) {
+		return ack(protocol.PondDownloadAck{OK: false, Error: "not permitted"})
+	}
+
+	if err := ack(protocol.PondDownloadAck{OK: true, Name: f.Name, Size: f.Size, XXHash: f.XXHash}); err != nil {
+		return fmt.Errorf("send ack: %w", err)
+	}
+
+	src, err := os.Open(filepath.Join(h.Pond.BlobsDir(), f.FileID))
+	if err != nil {
+		return fmt.Errorf("open blob: %w", err)
+	}
+	defer src.Close()
+
+	if _, err := io.Copy(stream, src); err != nil {
+		return fmt.Errorf("send blob: %w", err)
+	}
+	return nil
+}
+
+func (h *Host) handleDelete(memberID string, req protocol.PondRequest) protocol.PondDeleteResponse {
+	member, err := h.Pond.Store.GetMember(memberID)
+	if err != nil || member == nil {
+		return protocol.PondDeleteResponse{OK: false, Error: "unknown member"}
+	}
+	f, err := h.Pond.Store.GetFile(req.FileID)
+	if err != nil {
+		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
+	}
+	if f == nil {
+		return protocol.PondDeleteResponse{OK: false, Error: "file not found"}
+	}
+	if !canDelete(h.Pond.Settings, *member, *f) {
+		return protocol.PondDeleteResponse{OK: false, Error: "not permitted"}
+	}
+
+	if err := os.Remove(filepath.Join(h.Pond.BlobsDir(), f.FileID)); err != nil && !os.IsNotExist(err) {
+		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
+	}
+	if err := h.Pond.Store.DeleteFile(f.FileID); err != nil {
+		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
+	}
+	return protocol.PondDeleteResponse{OK: true}
 }

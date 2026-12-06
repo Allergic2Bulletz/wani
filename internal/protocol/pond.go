@@ -14,8 +14,12 @@ type PondSettings struct {
 
 // Pond request ops (the "op" field of a PondRequest).
 const (
-	PondOpJoin  = "join"
-	PondOpHello = "hello"
+	PondOpJoin      = "join"
+	PondOpHello     = "hello"
+	PondOpFilesList = "files_list"
+	PondOpUpload    = "upload"
+	PondOpDownload  = "download"
+	PondOpDelete    = "delete"
 )
 
 // PondRequest is the single JSON line a member writes to start a pond
@@ -25,6 +29,59 @@ type PondRequest struct {
 	Op          string `json:"op"`
 	PubKey      []byte `json:"pubkey,omitempty"`       // join
 	DisplayName string `json:"display_name,omitempty"` // join
+	Space       string `json:"space,omitempty"`        // files_list
+	Name        string `json:"name,omitempty"`         // upload
+	Size        int64  `json:"size,omitempty"`         // upload
+	XXHash      uint64 `json:"xxhash,omitempty"`       // upload
+	FileID      string `json:"file_id,omitempty"`      // download, delete
+}
+
+// PondFileInfo describes one stored file, as returned by files_list.
+type PondFileInfo struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Size         int64  `json:"size"`
+	UploaderName string `json:"uploader_name"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+// PondFilesListResponse is the pond's reply to a PondOpFilesList request.
+type PondFilesListResponse struct {
+	OK    bool           `json:"ok"`
+	Error string         `json:"error,omitempty"`
+	Files []PondFileInfo `json:"files,omitempty"`
+}
+
+// PondUploadAck is the pond's first reply to a PondOpUpload request — sent
+// before the member streams the file's bytes on the same stream. The pond
+// has already checked permissions and the storage cap at this point.
+type PondUploadAck struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// PondUploadResult is the pond's second and final reply to a PondOpUpload
+// request, sent after it has received, hashed, and stored the bytes.
+type PondUploadResult struct {
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+	FileID string `json:"file_id,omitempty"`
+}
+
+// PondDownloadAck is the pond's first reply to a PondOpDownload request —
+// sent before it streams the file's bytes on the same stream.
+type PondDownloadAck struct {
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Size   int64  `json:"size,omitempty"`
+	XXHash uint64 `json:"xxhash,omitempty"`
+}
+
+// PondDeleteResponse is the pond's reply to a PondOpDelete request.
+type PondDeleteResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
 }
 
 // PondJoinResponse is the pond's reply to a PondOpJoin request.

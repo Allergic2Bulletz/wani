@@ -79,6 +79,9 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  pond invite                   — create a one-time invite code")
 	fmt.Fprintln(os.Stderr, "  pond join <code> -name <you>  — join a pond via an invite code")
 	fmt.Fprintln(os.Stderr, "  pond hello <pondID>           — reconnect and say hello to a joined pond")
+	fmt.Fprintln(os.Stderr, "  pond ls <pondID>              — list files in the shared folder")
+	fmt.Fprintln(os.Stderr, "  pond put <pondID> <file>      — upload a file to the shared folder")
+	fmt.Fprintln(os.Stderr, "  pond get <pondID> <fileID>    — download a file from the shared folder")
 }
 
 // runGUI starts the localhost GUI server, opens it in the default browser,
@@ -261,7 +264,7 @@ func runReceive(args []string) error {
 
 func runPond(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("pond: missing subcommand\nusage: wani-client pond <create|serve|invite|join|hello> [args]")
+		return fmt.Errorf("pond: missing subcommand\nusage: wani-client pond <create|serve|invite|join|hello|ls|put|get> [args]")
 	}
 	switch args[0] {
 	case "create":
@@ -274,6 +277,12 @@ func runPond(args []string) error {
 		return runPondJoin(args[1:])
 	case "hello":
 		return runPondHello(args[1:])
+	case "ls":
+		return runPondLs(args[1:])
+	case "put":
+		return runPondPut(args[1:])
+	case "get":
+		return runPondGet(args[1:])
 	default:
 		return fmt.Errorf("pond: unknown subcommand: %s", args[0])
 	}
@@ -439,5 +448,104 @@ func runPondHello(args []string) error {
 
 	fmt.Printf("Hello from the pond!\nMember ID: %s\nDisplay name: %s\nAdmin: %v\nInbox: %d item(s)\n",
 		resp.MemberID, resp.DisplayName, resp.IsAdmin, resp.InboxCount)
+	return nil
+}
+
+func runPondLs(args []string) error {
+	fs := flag.NewFlagSet("pond ls", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond ls: missing pond ID\nusage: wani-client pond ls <pondID>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond ls: %w", err)
+	}
+
+	files, err := client.PondFilesList(context.Background(), *serverURL, fs.Arg(0), dir, "shared")
+	if err != nil {
+		return fmt.Errorf("pond ls: %w", err)
+	}
+	if len(files) == 0 {
+		fmt.Println("(shared folder is empty)")
+		return nil
+	}
+	for _, f := range files {
+		fmt.Printf("%s  %10d bytes  %-20s  uploaded by %s\n", f.ID, f.Size, f.Name, f.UploaderName)
+	}
+	return nil
+}
+
+// singleFileProgress renders a progress bar for one file transfer (pond
+// put/get only ever move one file per command, unlike send/receive).
+func singleFileProgress(label string) client.ProgressFunc {
+	var bar *progressbar.ProgressBar
+	return func(path string, written, total int64) {
+		if bar == nil {
+			bar = progressbar.NewOptions64(
+				total,
+				progressbar.OptionSetDescription(label),
+				progressbar.OptionSetWriter(os.Stderr),
+				progressbar.OptionShowBytes(true),
+				progressbar.OptionSetWidth(40),
+				progressbar.OptionThrottle(65*time.Millisecond),
+				progressbar.OptionShowCount(),
+				progressbar.OptionSpinnerType(14),
+				progressbar.OptionFullWidth(),
+				progressbar.OptionSetRenderBlankState(true),
+			)
+		}
+		bar.Set64(written) //nolint:errcheck
+		if written >= total {
+			bar.Finish() //nolint:errcheck
+			fmt.Println()
+		}
+	}
+}
+
+func runPondPut(args []string) error {
+	fs := flag.NewFlagSet("pond put", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("pond put: missing args\nusage: wani-client pond put <pondID> <file>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond put: %w", err)
+	}
+
+	fileID, err := client.PondUpload(context.Background(), *serverURL, fs.Arg(0), dir, fs.Arg(1), singleFileProgress(fs.Arg(1)))
+	if err != nil {
+		return fmt.Errorf("pond put: %w", err)
+	}
+	fmt.Printf("Uploaded. File ID: %s\n", fileID)
+	return nil
+}
+
+func runPondGet(args []string) error {
+	fs := flag.NewFlagSet("pond get", flag.ContinueOnError)
+	outDir := fs.String("out", ".", "destination directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("pond get: missing args\nusage: wani-client pond get <pondID> <fileID> [-out dir]")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond get: %w", err)
+	}
+
+	if err := client.PondDownload(context.Background(), *serverURL, fs.Arg(0), dir, fs.Arg(1), *outDir, singleFileProgress(fs.Arg(1))); err != nil {
+		return fmt.Errorf("pond get: %w", err)
+	}
+	fmt.Printf("Downloaded to %s\n", *outDir)
 	return nil
 }

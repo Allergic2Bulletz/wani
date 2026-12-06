@@ -21,7 +21,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		// Upgrade already wrote an HTTP error response; just return.
 		return
 	}
+	s.trackConn(conn)
 	defer func() {
+		s.untrackConn(conn)
 		conn.Close()
 		s.cleanupConn(conn)
 	}()

@@ -88,6 +88,17 @@ func (s *Store) migrate() error {
 			expires_at INTEGER,
 			used_by TEXT
 		)`,
+		`CREATE TABLE IF NOT EXISTS files (
+			file_id TEXT PRIMARY KEY,
+			space TEXT,
+			name TEXT,
+			size INTEGER,
+			xxhash INTEGER,
+			uploader_id TEXT,
+			created_at INTEGER,
+			expires_at INTEGER,
+			state TEXT
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -305,4 +316,104 @@ func (s *Store) MarkInviteUsed(nameplate, usedBy string) error {
 		return fmt.Errorf("pond.MarkInviteUsed: invite not found or already used")
 	}
 	return nil
+}
+
+// File is a row in the files table. Space is "shared" for M3; the
+// "inbox:<memberID>" spaces from the mail room are added in M4. State is
+// "stored" for M3 — "delivered" (mail room items, deleted after pickup)
+// also arrives in M4.
+type File struct {
+	FileID     string
+	Space      string
+	Name       string
+	Size       int64
+	XXHash     uint64
+	UploaderID string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
+	State      string
+}
+
+// AddFile inserts a new file row.
+func (s *Store) AddFile(f File) error {
+	_, err := s.db.Exec(
+		`INSERT INTO files(file_id, space, name, size, xxhash, uploader_id, created_at, expires_at, state)
+		 VALUES(?,?,?,?,?,?,?,?,?)`,
+		f.FileID, f.Space, f.Name, f.Size, int64(f.XXHash), f.UploaderID,
+		f.CreatedAt.Unix(), f.ExpiresAt.Unix(), f.State,
+	)
+	if err != nil {
+		return fmt.Errorf("pond.AddFile: %w", err)
+	}
+	return nil
+}
+
+// GetFile returns the file with fileID, or (nil, nil) if not found.
+func (s *Store) GetFile(fileID string) (*File, error) {
+	row := s.db.QueryRow(
+		`SELECT file_id, space, name, size, xxhash, uploader_id, created_at, expires_at, state
+		 FROM files WHERE file_id=?`, fileID,
+	)
+	f, err := scanFile(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pond.GetFile: %w", err)
+	}
+	return f, nil
+}
+
+// ListFiles returns every file in space, oldest first.
+func (s *Store) ListFiles(space string) ([]File, error) {
+	rows, err := s.db.Query(
+		`SELECT file_id, space, name, size, xxhash, uploader_id, created_at, expires_at, state
+		 FROM files WHERE space=? ORDER BY created_at`, space,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("pond.ListFiles: %w", err)
+	}
+	defer rows.Close()
+
+	var files []File
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, fmt.Errorf("pond.ListFiles: scan: %w", err)
+		}
+		files = append(files, *f)
+	}
+	return files, rows.Err()
+}
+
+// DeleteFile removes the file row for fileID. The caller is responsible for
+// removing the underlying blob.
+func (s *Store) DeleteFile(fileID string) error {
+	if _, err := s.db.Exec(`DELETE FROM files WHERE file_id=?`, fileID); err != nil {
+		return fmt.Errorf("pond.DeleteFile: %w", err)
+	}
+	return nil
+}
+
+// TotalStorageUsed returns the sum of all stored files' sizes, across every
+// space — the whole pond shares one storage cap.
+func (s *Store) TotalStorageUsed() (int64, error) {
+	var total int64
+	if err := s.db.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM files`).Scan(&total); err != nil {
+		return 0, fmt.Errorf("pond.TotalStorageUsed: %w", err)
+	}
+	return total, nil
+}
+
+func scanFile(row scanner) (*File, error) {
+	var f File
+	var createdAt, expiresAt int64
+	var xxhash int64
+	if err := row.Scan(&f.FileID, &f.Space, &f.Name, &f.Size, &xxhash, &f.UploaderID, &createdAt, &expiresAt, &f.State); err != nil {
+		return nil, err
+	}
+	f.XXHash = uint64(xxhash)
+	f.CreatedAt = time.Unix(createdAt, 0)
+	f.ExpiresAt = time.Unix(expiresAt, 0)
+	return &f, nil
 }
