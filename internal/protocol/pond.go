@@ -14,12 +14,22 @@ type PondSettings struct {
 
 // Pond request ops (the "op" field of a PondRequest).
 const (
-	PondOpJoin      = "join"
-	PondOpHello     = "hello"
-	PondOpFilesList = "files_list"
-	PondOpUpload    = "upload"
-	PondOpDownload  = "download"
-	PondOpDelete    = "delete"
+	PondOpJoin         = "join"
+	PondOpHello        = "hello"
+	PondOpFilesList    = "files_list"
+	PondOpUpload       = "upload"
+	PondOpDownload     = "download"
+	PondOpDelete       = "delete"
+	PondOpMembersList  = "members_list"
+	PondOpInboxAck     = "inbox_ack"
+	PondOpInboxDecline = "inbox_decline"
+	PondOpEvents       = "events"
+)
+
+// Upload targets (the "target" field of a PondRequest for PondOpUpload).
+const (
+	UploadTargetShared = "shared"
+	UploadTargetMember = "member"
 )
 
 // PondRequest is the single JSON line a member writes to start a pond
@@ -33,7 +43,9 @@ type PondRequest struct {
 	Name        string `json:"name,omitempty"`         // upload
 	Size        int64  `json:"size,omitempty"`         // upload
 	XXHash      uint64 `json:"xxhash,omitempty"`       // upload
-	FileID      string `json:"file_id,omitempty"`      // download, delete
+	FileID      string `json:"file_id,omitempty"`      // download, delete, inbox_ack, inbox_decline
+	Target      string `json:"target,omitempty"`       // upload: "shared" (default) or "member"
+	ToMemberID  string `json:"to_member_id,omitempty"` // upload with target "member"
 }
 
 // PondFileInfo describes one stored file, as returned by files_list.
@@ -104,4 +116,42 @@ type PondHelloResponse struct {
 	IsAdmin     bool         `json:"is_admin,omitempty"`
 	Settings    PondSettings `json:"settings,omitempty"`
 	InboxCount  int          `json:"inbox_count,omitempty"`
+}
+
+// PondMemberInfo describes one pond member, as returned by members_list.
+type PondMemberInfo struct {
+	MemberID      string `json:"member_id"`
+	DisplayName   string `json:"display_name"`
+	IsAdmin       bool   `json:"is_admin"`
+	AcceptsDirect bool   `json:"accepts_direct"`
+}
+
+// PondMembersListResponse is the pond's reply to a PondOpMembersList request.
+type PondMembersListResponse struct {
+	OK      bool             `json:"ok"`
+	Error   string           `json:"error,omitempty"`
+	Members []PondMemberInfo `json:"members,omitempty"`
+}
+
+// PondInboxAckResponse is the pond's reply to a PondOpInboxAck request.
+type PondInboxAckResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// PondInboxDeclineResponse is the pond's reply to a PondOpInboxDecline request.
+type PondInboxDeclineResponse struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+// Pond event types (the "type" field of a PondEvent).
+const PondEventInbox = "inbox"
+
+// PondEvent is one JSON line the pond writes, unprompted, on a connection
+// that has sent a PondOpEvents request — it keeps writing these for as long
+// as that connection stays open, rather than a single request/response.
+type PondEvent struct {
+	Type string        `json:"type"`
+	File *PondFileInfo `json:"file,omitempty"` // PondEventInbox
 }

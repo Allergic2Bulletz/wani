@@ -1,19 +1,27 @@
 package pond
 
-// All storage-permission checks go through these three functions so a
-// future space (folders, groups, the M4 mail room) plugs in without
-// touching the request handlers that call them.
+// All storage-permission checks go through these functions so a future
+// space (folders, groups, ...) plugs in without touching the request
+// handlers that call them.
 //
-// Only "shared" is implemented for M3; "inbox:<memberID>" spaces arrive
-// in M4.
+// "shared" is the M3 shared folder. "inbox:<memberID>" is the M4 mail
+// room — a member can only ever read their own inbox; there's no
+// admin-views-other-inboxes feature in the MVP (explicitly deferred, see
+// docs/mvp/MVP_PLAN.md's cut list).
 
 const SpaceShared = "shared"
 
+func inboxSpace(memberID string) string {
+	return "inbox:" + memberID
+}
+
 // canRead reports whether member can see files in space.
 func canRead(settings Settings, space string, member Member) bool {
-	switch space {
-	case SpaceShared:
+	switch {
+	case space == SpaceShared:
 		return settings.SharedEnabled
+	case space == inboxSpace(member.MemberID):
+		return settings.MailroomEnabled
 	default:
 		return false
 	}
@@ -27,6 +35,23 @@ func canWrite(settings Settings, space string, member Member) bool {
 	default:
 		return false
 	}
+}
+
+// canSendToMember reports whether sending a mail-room item to recipient is
+// currently allowed, and if not, why — mail room must be enabled,
+// member-to-member sending must be on, and the recipient must currently
+// accept files from other members.
+func canSendToMember(settings Settings, recipient Member) (bool, string) {
+	if !settings.MailroomEnabled {
+		return false, "mail room is disabled"
+	}
+	if !settings.MemberToMember {
+		return false, "member-to-member sending is disabled"
+	}
+	if !recipient.AcceptsDirect {
+		return false, "recipient is not accepting files from other members"
+	}
+	return true, ""
 }
 
 // canDelete reports whether member can delete file, which must already be

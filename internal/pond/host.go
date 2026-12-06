@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -55,17 +56,61 @@ type Host struct {
 	Pond      *Pond
 	ServerURL string
 	Events    HostEvents
+
+	// subsMu guards subs, which tracks members currently holding an
+	// "events" connection open, so a mail delivery can push them a
+	// notification immediately instead of only showing up on their next
+	// hello/inbox check.
+	subsMu sync.Mutex
+	subs   map[string][]chan protocol.PondEvent
 }
 
 // NewHost creates a Host for an already-created or already-opened pond.
 func NewHost(p *Pond, serverURL string, events HostEvents) *Host {
-	return &Host{Pond: p, ServerURL: serverURL, Events: events}
+	return &Host{Pond: p, ServerURL: serverURL, Events: events, subs: make(map[string][]chan protocol.PondEvent)}
+}
+
+// subscribe registers a channel to receive events pushed to memberID, and
+// returns an unsubscribe function to call when the events connection ends.
+func (h *Host) subscribe(memberID string) (ch chan protocol.PondEvent, unsubscribe func()) {
+	ch = make(chan protocol.PondEvent, 8)
+	h.subsMu.Lock()
+	h.subs[memberID] = append(h.subs[memberID], ch)
+	h.subsMu.Unlock()
+	return ch, func() {
+		h.subsMu.Lock()
+		defer h.subsMu.Unlock()
+		chans := h.subs[memberID]
+		for i, c := range chans {
+			if c == ch {
+				h.subs[memberID] = append(chans[:i], chans[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+// notifyMember pushes ev to every events connection memberID currently has
+// open, if any. Non-blocking: a slow or stuck subscriber never holds up the
+// delivery that triggered the notification.
+func (h *Host) notifyMember(memberID string, ev protocol.PondEvent) {
+	h.subsMu.Lock()
+	chans := append([]chan protocol.PondEvent(nil), h.subs[memberID]...)
+	h.subsMu.Unlock()
+	for _, ch := range chans {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 // Run registers the pond and handles pond_incoming notifications until ctx
 // is canceled, reconnecting with capped exponential backoff if the control
 // connection drops.
 func (h *Host) Run(ctx context.Context) error {
+	go h.runSweeper(ctx)
+
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 	for {
@@ -84,6 +129,41 @@ func (h *Host) Run(ctx context.Context) error {
 		if backoff > maxBackoff {
 			backoff = maxBackoff
 		}
+	}
+}
+
+// runSweeper deletes mail-room items past the pond's configured expiry once
+// an hour, until ctx is canceled.
+func (h *Host) runSweeper(ctx context.Context) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.sweepExpiredInbox()
+		}
+	}
+}
+
+func (h *Host) sweepExpiredInbox() {
+	cutoff := time.Now().AddDate(0, 0, -h.Pond.Settings.MailroomExpiryDays)
+	expired, err := h.Pond.Store.ExpiredInboxFiles(cutoff)
+	if err != nil {
+		h.Events.reportError(fmt.Errorf("pond.Host: sweep: %w", err))
+		return
+	}
+	for _, f := range expired {
+		if err := os.Remove(filepath.Join(h.Pond.BlobsDir(), f.FileID)); err != nil && !os.IsNotExist(err) {
+			h.Events.reportError(fmt.Errorf("pond.Host: sweep: remove blob %s: %w", f.FileID, err))
+			continue
+		}
+		if err := h.Pond.Store.DeleteFile(f.FileID); err != nil {
+			h.Events.reportError(fmt.Errorf("pond.Host: sweep: delete row %s: %w", f.FileID, err))
+			continue
+		}
+		h.Events.status(fmt.Sprintf("Expired unclaimed mail item %s (%s)", f.FileID, f.Name))
 	}
 }
 
@@ -332,6 +412,26 @@ func (h *Host) handleMemberReconnect(ctx context.Context, sc *client.SignalingCl
 		if err := json.NewEncoder(stream).Encode(h.handleDelete(memberID, req)); err != nil {
 			return fmt.Errorf("encode response: %w", err)
 		}
+	case protocol.PondOpMembersList:
+		if err := json.NewEncoder(stream).Encode(h.handleMembersList()); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	case protocol.PondOpInboxAck:
+		if err := json.NewEncoder(stream).Encode(h.handleInboxAck(memberID, req)); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	case protocol.PondOpInboxDecline:
+		if err := json.NewEncoder(stream).Encode(h.handleInboxDecline(memberID, req)); err != nil {
+			return fmt.Errorf("encode response: %w", err)
+		}
+	case protocol.PondOpEvents:
+		// Unlike every other op, this one doesn't send a single response and
+		// return — it keeps the stream open, pushing events as they happen,
+		// until the member disconnects or ctx is canceled. It deliberately
+		// skips the waitForPeerClose call below (there's nothing to wait
+		// for: the connection closing IS how this handler ends).
+		h.handleEvents(ctx, stream, memberID)
+		return nil
 	default:
 		return fmt.Errorf("unknown op %q for member mode", req.Op)
 	}
@@ -345,13 +445,101 @@ func (h *Host) handleHello(memberID string) protocol.PondHelloResponse {
 	if err != nil || m == nil {
 		return protocol.PondHelloResponse{OK: false, Error: "unknown member"}
 	}
+	inboxCount, err := h.Pond.Store.CountFiles(inboxSpace(memberID))
+	if err != nil {
+		return protocol.PondHelloResponse{OK: false, Error: "internal error"}
+	}
 	return protocol.PondHelloResponse{
 		OK:          true,
 		MemberID:    m.MemberID,
 		DisplayName: m.DisplayName,
 		IsAdmin:     m.IsAdmin,
 		Settings:    h.Pond.Settings,
-		InboxCount:  0, // mail room isn't implemented until M4
+		InboxCount:  inboxCount,
+	}
+}
+
+func (h *Host) handleMembersList() protocol.PondMembersListResponse {
+	members, err := h.Pond.Store.ListMembers()
+	if err != nil {
+		return protocol.PondMembersListResponse{OK: false, Error: "internal error"}
+	}
+	infos := make([]protocol.PondMemberInfo, 0, len(members))
+	for _, m := range members {
+		infos = append(infos, protocol.PondMemberInfo{
+			MemberID:      m.MemberID,
+			DisplayName:   m.DisplayName,
+			IsAdmin:       m.IsAdmin,
+			AcceptsDirect: m.AcceptsDirect,
+		})
+	}
+	return protocol.PondMembersListResponse{OK: true, Members: infos}
+}
+
+// handleInboxAck marks an inbox item delivered after a successful download:
+// the caller must already own the item (it's in their own inbox space).
+func (h *Host) handleInboxAck(memberID string, req protocol.PondRequest) protocol.PondInboxAckResponse {
+	f, err := h.inboxFileForMember(memberID, req.FileID)
+	if err != nil {
+		return protocol.PondInboxAckResponse{OK: false, Error: err.Error()}
+	}
+	if err := h.deleteStoredFile(*f); err != nil {
+		return protocol.PondInboxAckResponse{OK: false, Error: "internal error"}
+	}
+	return protocol.PondInboxAckResponse{OK: true}
+}
+
+// handleInboxDecline deletes an inbox item without it ever being downloaded.
+func (h *Host) handleInboxDecline(memberID string, req protocol.PondRequest) protocol.PondInboxDeclineResponse {
+	f, err := h.inboxFileForMember(memberID, req.FileID)
+	if err != nil {
+		return protocol.PondInboxDeclineResponse{OK: false, Error: err.Error()}
+	}
+	if err := h.deleteStoredFile(*f); err != nil {
+		return protocol.PondInboxDeclineResponse{OK: false, Error: "internal error"}
+	}
+	return protocol.PondInboxDeclineResponse{OK: true}
+}
+
+// inboxFileForMember looks up fileID and confirms it's in memberID's own
+// inbox — a member can only ack/decline their own mail.
+func (h *Host) inboxFileForMember(memberID, fileID string) (*File, error) {
+	f, err := h.Pond.Store.GetFile(fileID)
+	if err != nil {
+		return nil, fmt.Errorf("internal error")
+	}
+	if f == nil {
+		return nil, fmt.Errorf("file not found")
+	}
+	if f.Space != inboxSpace(memberID) {
+		return nil, fmt.Errorf("not permitted")
+	}
+	return f, nil
+}
+
+func (h *Host) deleteStoredFile(f File) error {
+	if err := os.Remove(filepath.Join(h.Pond.BlobsDir(), f.FileID)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return h.Pond.Store.DeleteFile(f.FileID)
+}
+
+// handleEvents keeps stream open, writing a JSON line for every event
+// pushed to memberID, until the member disconnects or ctx is canceled.
+func (h *Host) handleEvents(ctx context.Context, stream *quic.Stream, memberID string) {
+	ch, unsubscribe := h.subscribe(memberID)
+	defer unsubscribe()
+
+	enc := json.NewEncoder(stream)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			if err := enc.Encode(ev); err != nil {
+				return
+			}
+		}
 	}
 }
 
@@ -401,9 +589,32 @@ func (h *Host) handleUpload(stream *quic.Stream, memberID string, req protocol.P
 	if err != nil || member == nil {
 		return ack(false, "unknown member")
 	}
-	if !canWrite(h.Pond.Settings, SpaceShared, *member) {
-		return ack(false, "shared folder is disabled")
+
+	target := req.Target
+	if target == "" {
+		target = protocol.UploadTargetShared
 	}
+
+	var space string
+	switch target {
+	case protocol.UploadTargetShared:
+		if !canWrite(h.Pond.Settings, SpaceShared, *member) {
+			return ack(false, "shared folder is disabled")
+		}
+		space = SpaceShared
+	case protocol.UploadTargetMember:
+		recipient, err := h.Pond.Store.GetMember(req.ToMemberID)
+		if err != nil || recipient == nil {
+			return ack(false, "unknown recipient")
+		}
+		if ok, reason := canSendToMember(h.Pond.Settings, *recipient); !ok {
+			return ack(false, reason)
+		}
+		space = inboxSpace(req.ToMemberID)
+	default:
+		return ack(false, "invalid upload target")
+	}
+
 	name, err := sanitizeFileName(req.Name)
 	if err != nil {
 		return ack(false, "invalid file name")
@@ -435,7 +646,7 @@ func (h *Host) handleUpload(stream *quic.Stream, memberID string, req protocol.P
 	now := time.Now()
 	if err := h.Pond.Store.AddFile(File{
 		FileID:     fileID,
-		Space:      SpaceShared,
+		Space:      space,
 		Name:       name,
 		Size:       req.Size,
 		XXHash:     req.XXHash,
@@ -445,6 +656,19 @@ func (h *Host) handleUpload(stream *quic.Stream, memberID string, req protocol.P
 		State:      "stored",
 	}); err != nil {
 		return fmt.Errorf("record file: %w", err)
+	}
+
+	if target == protocol.UploadTargetMember {
+		h.notifyMember(req.ToMemberID, protocol.PondEvent{
+			Type: protocol.PondEventInbox,
+			File: &protocol.PondFileInfo{
+				ID:           fileID,
+				Name:         name,
+				Size:         req.Size,
+				UploaderName: member.DisplayName,
+				CreatedAt:    now.Unix(),
+			},
+		})
 	}
 
 	return json.NewEncoder(stream).Encode(protocol.PondUploadResult{OK: true, FileID: fileID})

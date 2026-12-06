@@ -82,6 +82,12 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  pond ls <pondID>              — list files in the shared folder")
 	fmt.Fprintln(os.Stderr, "  pond put <pondID> <file>      — upload a file to the shared folder")
 	fmt.Fprintln(os.Stderr, "  pond get <pondID> <fileID>    — download a file from the shared folder")
+	fmt.Fprintln(os.Stderr, "  pond members <pondID>                  — list pond members")
+	fmt.Fprintln(os.Stderr, "  pond send <pondID> <memberID> <file>   — send a file to a member's inbox")
+	fmt.Fprintln(os.Stderr, "  pond inbox <pondID>                    — list your own inbox")
+	fmt.Fprintln(os.Stderr, "  pond inbox-accept <pondID> <fileID>    — download and accept an inbox item")
+	fmt.Fprintln(os.Stderr, "  pond inbox-decline <pondID> <fileID>   — decline an inbox item without downloading")
+	fmt.Fprintln(os.Stderr, "  pond watch <pondID>                    — stay connected and print inbox notifications live")
 }
 
 // runGUI starts the localhost GUI server, opens it in the default browser,
@@ -264,7 +270,7 @@ func runReceive(args []string) error {
 
 func runPond(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("pond: missing subcommand\nusage: wani-client pond <create|serve|invite|join|hello|ls|put|get> [args]")
+		return fmt.Errorf("pond: missing subcommand\nusage: wani-client pond <create|serve|invite|join|hello|ls|put|get|members|send|inbox|inbox-accept|inbox-decline|watch> [args]")
 	}
 	switch args[0] {
 	case "create":
@@ -283,6 +289,18 @@ func runPond(args []string) error {
 		return runPondPut(args[1:])
 	case "get":
 		return runPondGet(args[1:])
+	case "members":
+		return runPondMembers(args[1:])
+	case "send":
+		return runPondSend(args[1:])
+	case "inbox":
+		return runPondInbox(args[1:])
+	case "inbox-accept":
+		return runPondInboxAccept(args[1:])
+	case "inbox-decline":
+		return runPondInboxDecline(args[1:])
+	case "watch":
+		return runPondWatch(args[1:])
 	default:
 		return fmt.Errorf("pond: unknown subcommand: %s", args[0])
 	}
@@ -547,5 +565,185 @@ func runPondGet(args []string) error {
 		return fmt.Errorf("pond get: %w", err)
 	}
 	fmt.Printf("Downloaded to %s\n", *outDir)
+	return nil
+}
+
+func runPondMembers(args []string) error {
+	fs := flag.NewFlagSet("pond members", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond members: missing pond ID\nusage: wani-client pond members <pondID>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond members: %w", err)
+	}
+
+	members, err := client.PondMembersList(context.Background(), *serverURL, fs.Arg(0), dir)
+	if err != nil {
+		return fmt.Errorf("pond members: %w", err)
+	}
+	for _, m := range members {
+		admin := ""
+		if m.IsAdmin {
+			admin = " (admin)"
+		}
+		accepts := "accepting direct sends"
+		if !m.AcceptsDirect {
+			accepts = "not accepting direct sends"
+		}
+		fmt.Printf("%s  %-20s%s  %s\n", m.MemberID, m.DisplayName, admin, accepts)
+	}
+	return nil
+}
+
+func runPondSend(args []string) error {
+	fs := flag.NewFlagSet("pond send", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 3 {
+		return fmt.Errorf("pond send: missing args\nusage: wani-client pond send <pondID> <memberID> <file>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond send: %w", err)
+	}
+
+	fileID, err := client.PondSendToMember(context.Background(), *serverURL, fs.Arg(0), dir, fs.Arg(1), fs.Arg(2), singleFileProgress(fs.Arg(2)))
+	if err != nil {
+		return fmt.Errorf("pond send: %w", err)
+	}
+	fmt.Printf("Sent. File ID: %s\n", fileID)
+	return nil
+}
+
+func runPondInbox(args []string) error {
+	fs := flag.NewFlagSet("pond inbox", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond inbox: missing pond ID\nusage: wani-client pond inbox <pondID>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond inbox: %w", err)
+	}
+
+	files, err := client.PondInboxList(context.Background(), *serverURL, fs.Arg(0), dir)
+	if err != nil {
+		return fmt.Errorf("pond inbox: %w", err)
+	}
+	if len(files) == 0 {
+		fmt.Println("(inbox is empty)")
+		return nil
+	}
+	for _, f := range files {
+		fmt.Printf("%s  %10d bytes  %-20s  from %s\n", f.ID, f.Size, f.Name, f.UploaderName)
+	}
+	return nil
+}
+
+func runPondInboxAccept(args []string) error {
+	fs := flag.NewFlagSet("pond inbox-accept", flag.ContinueOnError)
+	outDir := fs.String("out", ".", "destination directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("pond inbox-accept: missing args\nusage: wani-client pond inbox-accept <pondID> <fileID> [-out dir]")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond inbox-accept: %w", err)
+	}
+
+	pondID, fileID := fs.Arg(0), fs.Arg(1)
+	if err := client.PondDownload(context.Background(), *serverURL, pondID, dir, fileID, *outDir, singleFileProgress(fileID)); err != nil {
+		return fmt.Errorf("pond inbox-accept: %w", err)
+	}
+	if err := client.PondInboxAck(context.Background(), *serverURL, pondID, dir, fileID); err != nil {
+		return fmt.Errorf("pond inbox-accept: downloaded, but failed to acknowledge: %w", err)
+	}
+	fmt.Printf("Downloaded to %s\n", *outDir)
+	return nil
+}
+
+func runPondInboxDecline(args []string) error {
+	fs := flag.NewFlagSet("pond inbox-decline", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return fmt.Errorf("pond inbox-decline: missing args\nusage: wani-client pond inbox-decline <pondID> <fileID>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond inbox-decline: %w", err)
+	}
+
+	if err := client.PondInboxDecline(context.Background(), *serverURL, fs.Arg(0), dir, fs.Arg(1)); err != nil {
+		return fmt.Errorf("pond inbox-decline: %w", err)
+	}
+	fmt.Println("Declined.")
+	return nil
+}
+
+func runPondWatch(args []string) error {
+	fs := flag.NewFlagSet("pond watch", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond watch: missing pond ID\nusage: wani-client pond watch <pondID>")
+	}
+	pondID := fs.Arg(0)
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond watch: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	go func() {
+		<-sigCh
+		fmt.Println("Shutting down...")
+		cancel()
+	}()
+
+	fmt.Println("Watching for inbox notifications. Press Ctrl+C to stop.")
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+	for ctx.Err() == nil {
+		err := client.PondWatchEvents(ctx, *serverURL, pondID, dir, func(ev protocol.PondEvent) {
+			switch ev.Type {
+			case protocol.PondEventInbox:
+				fmt.Printf("New inbox item: %s (%d bytes) from %s\n", ev.File.Name, ev.File.Size, ev.File.UploaderName)
+			}
+		})
+		if ctx.Err() != nil {
+			return nil
+		}
+		fmt.Fprintln(os.Stderr, "watch connection dropped:", err)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
 	return nil
 }

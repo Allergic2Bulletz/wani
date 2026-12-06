@@ -323,6 +323,16 @@ func PondFilesList(ctx context.Context, serverURL, pondID, dataDir, space string
 // PondUpload uploads filePath to the pond's shared folder. progress may be
 // nil.
 func PondUpload(ctx context.Context, serverURL, pondID, dataDir, filePath string, progress ProgressFunc) (fileID string, err error) {
+	return pondUpload(ctx, serverURL, pondID, dataDir, filePath, protocol.UploadTargetShared, "", progress)
+}
+
+// PondSendToMember uploads filePath to toMemberID's inbox in the mail room.
+// progress may be nil.
+func PondSendToMember(ctx context.Context, serverURL, pondID, dataDir, toMemberID, filePath string, progress ProgressFunc) (fileID string, err error) {
+	return pondUpload(ctx, serverURL, pondID, dataDir, filePath, protocol.UploadTargetMember, toMemberID, progress)
+}
+
+func pondUpload(ctx context.Context, serverURL, pondID, dataDir, filePath, target, toMemberID string, progress ProgressFunc) (fileID string, err error) {
 	deviceKey, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dataDir))
 	if err != nil {
 		return "", fmt.Errorf("client.PondUpload: device key: %w", err)
@@ -362,10 +372,12 @@ func PondUpload(ctx context.Context, serverURL, pondID, dataDir, filePath string
 	}
 
 	req := protocol.PondRequest{
-		Op:     protocol.PondOpUpload,
-		Name:   filepath.Base(filePath),
-		Size:   info.Size(),
-		XXHash: h.Sum64(),
+		Op:         protocol.PondOpUpload,
+		Name:       filepath.Base(filePath),
+		Size:       info.Size(),
+		XXHash:     h.Sum64(),
+		Target:     target,
+		ToMemberID: toMemberID,
 	}
 	if err := json.NewEncoder(stream).Encode(req); err != nil {
 		return "", fmt.Errorf("client.PondUpload: send request: %w", err)
@@ -465,6 +477,138 @@ func PondDownload(ctx context.Context, serverURL, pondID, dataDir, fileID, outDi
 		return fmt.Errorf("client.PondDownload: xxHash mismatch — downloaded file may be corrupt")
 	}
 	return nil
+}
+
+// PondMembersList lists every member of the pond.
+func PondMembersList(ctx context.Context, serverURL, pondID, dataDir string) ([]protocol.PondMemberInfo, error) {
+	deviceKey, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dataDir))
+	if err != nil {
+		return nil, fmt.Errorf("client.PondMembersList: device key: %w", err)
+	}
+	quicConn, cancel, err := dialPondMutualTLS(ctx, serverURL, pondID, dataDir, deviceKey)
+	if err != nil {
+		return nil, fmt.Errorf("client.PondMembersList: %w", err)
+	}
+	defer cancel()
+	defer quicConn.CloseWithError(0, "done")
+
+	stream, err := quicConn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("client.PondMembersList: open stream: %w", err)
+	}
+	defer stream.Close()
+
+	if err := json.NewEncoder(stream).Encode(protocol.PondRequest{Op: protocol.PondOpMembersList}); err != nil {
+		return nil, fmt.Errorf("client.PondMembersList: send request: %w", err)
+	}
+	var resp protocol.PondMembersListResponse
+	if err := json.NewDecoder(stream).Decode(&resp); err != nil {
+		return nil, fmt.Errorf("client.PondMembersList: read response: %w", err)
+	}
+	if !resp.OK {
+		return nil, fmt.Errorf("client.PondMembersList: %s", resp.Error)
+	}
+	return resp.Members, nil
+}
+
+// PondInboxList lists the files waiting in the calling device's own inbox.
+func PondInboxList(ctx context.Context, serverURL, pondID, dataDir string) ([]protocol.PondFileInfo, error) {
+	info, err := LoadPondInfo(dataDir, pondID)
+	if err != nil {
+		return nil, fmt.Errorf("client.PondInboxList: %w", err)
+	}
+	if info == nil {
+		return nil, fmt.Errorf("client.PondInboxList: this device hasn't joined pond %s — use 'pond join' first", pondID)
+	}
+	return PondFilesList(ctx, serverURL, pondID, dataDir, "inbox:"+info.MyMemberID)
+}
+
+// PondInboxAck marks fileID delivered after a successful download, and
+// deletes it from the pond. Call this after PondDownload succeeds.
+func PondInboxAck(ctx context.Context, serverURL, pondID, dataDir, fileID string) error {
+	return pondInboxFinish(ctx, serverURL, pondID, dataDir, protocol.PondOpInboxAck, fileID)
+}
+
+// PondInboxDecline deletes fileID from the pond without downloading it.
+func PondInboxDecline(ctx context.Context, serverURL, pondID, dataDir, fileID string) error {
+	return pondInboxFinish(ctx, serverURL, pondID, dataDir, protocol.PondOpInboxDecline, fileID)
+}
+
+func pondInboxFinish(ctx context.Context, serverURL, pondID, dataDir, op, fileID string) error {
+	deviceKey, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dataDir))
+	if err != nil {
+		return fmt.Errorf("client.pondInboxFinish: device key: %w", err)
+	}
+	quicConn, cancel, err := dialPondMutualTLS(ctx, serverURL, pondID, dataDir, deviceKey)
+	if err != nil {
+		return fmt.Errorf("client.pondInboxFinish: %w", err)
+	}
+	defer cancel()
+	defer quicConn.CloseWithError(0, "done")
+
+	stream, err := quicConn.OpenStreamSync(ctx)
+	if err != nil {
+		return fmt.Errorf("client.pondInboxFinish: open stream: %w", err)
+	}
+	defer stream.Close()
+
+	if err := json.NewEncoder(stream).Encode(protocol.PondRequest{Op: op, FileID: fileID}); err != nil {
+		return fmt.Errorf("client.pondInboxFinish: send request: %w", err)
+	}
+	var resp struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error,omitempty"`
+	}
+	if err := json.NewDecoder(stream).Decode(&resp); err != nil {
+		return fmt.Errorf("client.pondInboxFinish: read response: %w", err)
+	}
+	if !resp.OK {
+		return fmt.Errorf("client.pondInboxFinish: %s", resp.Error)
+	}
+	return nil
+}
+
+// PondWatchEvents opens a dedicated connection to the pond and calls onEvent
+// for every event pushed while it stays open — e.g. new mail arriving.
+// It blocks until ctx is canceled or the connection drops (returning the
+// error that caused it); the caller is responsible for reconnecting with
+// backoff if it wants to keep watching, the same pattern pond.Host.Run uses
+// on the hosting side.
+func PondWatchEvents(ctx context.Context, serverURL, pondID, dataDir string, onEvent func(protocol.PondEvent)) error {
+	deviceKey, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dataDir))
+	if err != nil {
+		return fmt.Errorf("client.PondWatchEvents: device key: %w", err)
+	}
+	quicConn, cancel, err := dialPondMutualTLS(ctx, serverURL, pondID, dataDir, deviceKey)
+	if err != nil {
+		return fmt.Errorf("client.PondWatchEvents: %w", err)
+	}
+	defer cancel()
+	defer quicConn.CloseWithError(0, "done")
+
+	stream, err := quicConn.OpenStreamSync(ctx)
+	if err != nil {
+		return fmt.Errorf("client.PondWatchEvents: open stream: %w", err)
+	}
+	defer stream.Close()
+
+	if err := json.NewEncoder(stream).Encode(protocol.PondRequest{Op: protocol.PondOpEvents}); err != nil {
+		return fmt.Errorf("client.PondWatchEvents: send request: %w", err)
+	}
+
+	// The connection closing (ctx canceled, elsewhere) is what ends this
+	// loop — there's no final response to read, unlike every other op.
+	dec := json.NewDecoder(stream)
+	for {
+		var ev protocol.PondEvent
+		if err := dec.Decode(&ev); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("client.PondWatchEvents: %w", err)
+		}
+		onEvent(ev)
+	}
 }
 
 // PondDelete deletes fileID from the pond (uploader or admin only).

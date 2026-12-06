@@ -405,6 +405,39 @@ func (s *Store) TotalStorageUsed() (int64, error) {
 	return total, nil
 }
 
+// CountFiles returns how many files exist in space — used to report a
+// member's inbox count on hello.
+func (s *Store) CountFiles(space string) (int, error) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM files WHERE space=?`, space).Scan(&count); err != nil {
+		return 0, fmt.Errorf("pond.CountFiles: %w", err)
+	}
+	return count, nil
+}
+
+// ExpiredInboxFiles returns every mail-room file (space LIKE 'inbox:%')
+// created before cutoff, for the sweeper to delete.
+func (s *Store) ExpiredInboxFiles(cutoff time.Time) ([]File, error) {
+	rows, err := s.db.Query(
+		`SELECT file_id, space, name, size, xxhash, uploader_id, created_at, expires_at, state
+		 FROM files WHERE space LIKE 'inbox:%' AND created_at < ?`, cutoff.Unix(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("pond.ExpiredInboxFiles: %w", err)
+	}
+	defer rows.Close()
+
+	var files []File
+	for rows.Next() {
+		f, err := scanFile(rows)
+		if err != nil {
+			return nil, fmt.Errorf("pond.ExpiredInboxFiles: scan: %w", err)
+		}
+		files = append(files, *f)
+	}
+	return files, rows.Err()
+}
+
 func scanFile(row scanner) (*File, error) {
 	var f File
 	var createdAt, expiresAt int64
