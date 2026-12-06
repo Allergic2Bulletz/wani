@@ -93,7 +93,11 @@ func printUsage() {
 // runGUI starts the localhost GUI server, opens it in the default browser,
 // and blocks until the user interrupts (Ctrl+C) or closes the terminal.
 func runGUI() error {
-	srv, err := gui.New(gui.Options{ServerURL: *serverURL})
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("gui: %w", err)
+	}
+	srv, err := gui.New(gui.Options{ServerURL: *serverURL, DataDir: dir})
 	if err != nil {
 		return fmt.Errorf("gui: %w", err)
 	}

@@ -14,6 +14,17 @@
     });
   }
 
+  function apiGet(path) {
+    return fetch(path, { headers: { "X-Wani-Token": token } });
+  }
+
+  async function apiJSON(path, body) {
+    const resp = body === undefined ? await apiGet(path) : await api(path, body);
+    if (!resp.ok) throw new Error(await resp.text());
+    if (resp.status === 204 || resp.headers.get("content-length") === "0") return null;
+    return resp.json();
+  }
+
   const statusEl = document.getElementById("status");
   const progressWrap = document.getElementById("progress-wrap");
   const progressLabel = document.getElementById("progress-label");
@@ -53,7 +64,28 @@
       case "error":
         setStatus("Error: " + ev.message);
         break;
+      case "pond_inbox":
+        showToast(`New file "${ev.name}" from ${ev.from}`);
+        if (ev.pond_id === currentPondID) refreshPondInbox();
+        else refreshPondsList();
+        break;
     }
+  }
+
+  function showToast(msg, isError) {
+    const el = document.createElement("div");
+    el.className = isError ? "toast toast-error" : "toast";
+    el.textContent = msg;
+    document.getElementById("toasts").appendChild(el);
+    setTimeout(() => el.remove(), 6000);
+  }
+
+  // notify is the standard way to report the result of a pond action — the
+  // status line alone was easy to miss (several testers reported "nothing
+  // seemed to happen"), so every pond action also pops a toast.
+  function notify(msg, isError) {
+    setStatus(msg);
+    showToast(msg, isError);
   }
 
   // EventSource can't attach custom headers, so the token (required on every
@@ -98,6 +130,9 @@
       document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      setStatus("");
+      if (btn.dataset.tab === "ponds") refreshPondsList();
+      if (btn.dataset.tab === "host") refreshHostStatus();
     });
   });
 
@@ -138,4 +173,378 @@
   document.getElementById("browse-outdir-btn").addEventListener("click", () =>
     browseInto("/api/browse-folder", "recv-outdir")
   );
+
+  // browsePath opens a native file picker and returns the chosen path, or
+  // null if the dialog was canceled — used where there's no visible text
+  // input to drop the path into (pond upload/send).
+  async function browsePath() {
+    const result = await apiJSON("/api/browse-file", {});
+    if (result.canceled) return null;
+    return result.path;
+  }
+
+  function fmtBytes(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // ---- Ponds tab ----
+
+  let currentPondID = null;
+  let currentMemberID = null;
+  let isHostSelf = false; // true when viewing the host's own pond in-process
+  let pondUploadPath = "";
+  let pondSendPath = "";
+
+  // pondAPIBase routes every pond-detail call at either the normal
+  // member-over-the-wire endpoints, or — when the host is browsing their
+  // own pond — the in-process /api/host/self endpoints. Same view, same
+  // JS, just a different backend underneath.
+  function pondAPIBase() {
+    return isHostSelf ? "/api/host/self" : `/api/ponds/${currentPondID}`;
+  }
+
+  async function refreshPondsList() {
+    if (currentPondID) return; // detail view owns the screen for now
+    let ponds;
+    try {
+      ponds = await apiJSON("/api/ponds");
+    } catch (err) {
+      return;
+    }
+    const list = document.getElementById("ponds-list");
+    list.innerHTML = "";
+    for (const p of ponds) {
+      const row = document.createElement("div");
+      row.className = "pond-row";
+      const dot = `<span class="dot ${p.online ? "online" : "offline"}"></span>`;
+      const badge = p.inbox_count > 0 ? `<span class="badge">${p.inbox_count}</span>` : "";
+      row.innerHTML = `<span>${dot}${p.pond_name} — ${p.display_name}</span>${badge}`;
+      row.addEventListener("click", () => openPond(p.pond_id, p.pond_name, p.member_id, p.display_name));
+      list.appendChild(row);
+    }
+  }
+
+  async function openPond(pondID, pondName, memberID, displayName, selfMode) {
+    currentPondID = pondID;
+    currentMemberID = memberID;
+    isHostSelf = !!selfMode;
+    document.getElementById("ponds-join-form").classList.add("hidden");
+    document.getElementById("ponds-list").classList.add("hidden");
+    document.getElementById("pond-detail").classList.remove("hidden");
+    document.getElementById("pond-detail-name").textContent = pondName;
+    document.getElementById("pond-detail-profile").textContent =
+      `You: ${displayName} (member ID ${memberID})`;
+    pondUploadPath = "";
+    pondSendPath = "";
+    document.getElementById("pond-upload-path").textContent = "";
+    document.getElementById("pond-send-path").textContent = "";
+    await Promise.all([refreshPondShared(), refreshPondInbox(), refreshPondMembers()]);
+  }
+
+  document.getElementById("pond-back-btn").addEventListener("click", () => {
+    const wasHostSelf = isHostSelf;
+    currentPondID = null;
+    currentMemberID = null;
+    isHostSelf = false;
+    document.getElementById("pond-detail").classList.add("hidden");
+    if (wasHostSelf) {
+      document.querySelector('.tab-btn[data-tab="host"]').click();
+      return;
+    }
+    document.getElementById("ponds-join-form").classList.remove("hidden");
+    document.getElementById("ponds-list").classList.remove("hidden");
+    refreshPondsList();
+  });
+
+  function renderFileList(containerId, files, actionsFor) {
+    const el = document.getElementById(containerId);
+    el.innerHTML = "";
+    if (!files || files.length === 0) {
+      el.innerHTML = '<div class="muted">(empty)</div>';
+      return;
+    }
+    for (const f of files) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const who = f.uploader_name ? `uploaded by ${f.uploader_name}` : "";
+      row.innerHTML = `<span class="meta">${f.name} — ${fmtBytes(f.size)} ${who}</span><span class="actions"></span>`;
+      row.querySelector(".actions").append(...actionsFor(f));
+      el.appendChild(row);
+    }
+  }
+
+  function actionBtn(label, onClick) {
+    const b = document.createElement("button");
+    b.className = "secondary";
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  async function refreshPondShared() {
+    const files = await apiJSON(`${pondAPIBase()}/files?space=shared`);
+    renderFileList("pond-shared-list", files, (f) => [
+      actionBtn("Download", async () => {
+        try {
+          const r = await apiJSON(`${pondAPIBase()}/download`, { file_id: f.id });
+          notify(`Downloaded ${f.name} to ${r.out_dir}`);
+        } catch (err) {
+          notify("Error: " + err.message, true);
+        }
+      }),
+      actionBtn("Delete", async () => {
+        try {
+          await apiJSON(`${pondAPIBase()}/delete`, { file_id: f.id });
+          notify(`Deleted ${f.name}.`);
+          refreshPondShared();
+        } catch (err) {
+          notify("Error: " + err.message, true);
+        }
+      }),
+    ]);
+  }
+
+  async function refreshPondInbox() {
+    const files = await apiJSON(`${pondAPIBase()}/files?space=inbox`);
+    renderFileList("pond-inbox-list", files, (f) => [
+      actionBtn("Accept", async () => {
+        try {
+          const r = await apiJSON(`${pondAPIBase()}/inbox/accept`, { file_id: f.id });
+          notify(`Downloaded ${f.name} to ${r.out_dir}`);
+          refreshPondInbox();
+          refreshPondsList();
+        } catch (err) {
+          notify("Error: " + err.message, true);
+        }
+      }),
+      actionBtn("Decline", async () => {
+        try {
+          await apiJSON(`${pondAPIBase()}/inbox/decline`, { file_id: f.id });
+          notify(`Declined ${f.name}.`);
+          refreshPondInbox();
+        } catch (err) {
+          notify("Error: " + err.message, true);
+        }
+      }),
+    ]);
+  }
+
+  async function refreshPondMembers() {
+    const members = await apiJSON(`${pondAPIBase()}/members`);
+    const list = document.getElementById("pond-members-list");
+    list.innerHTML = "";
+    const select = document.getElementById("pond-send-member");
+    select.innerHTML = "";
+    for (const m of members) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const admin = m.is_admin ? " (admin)" : "";
+      row.innerHTML = `<span class="meta">${m.display_name}${admin}</span>`;
+      list.appendChild(row);
+
+      if (m.member_id === currentMemberID) continue; // can't send to yourself
+      const opt = document.createElement("option");
+      opt.value = m.member_id;
+      opt.textContent = m.display_name;
+      select.appendChild(opt);
+    }
+  }
+
+  document.getElementById("pond-join-btn").addEventListener("click", async () => {
+    const code = document.getElementById("pond-join-code").value.trim();
+    const displayName = document.getElementById("pond-join-name").value.trim();
+    if (!code) return notify("Enter an invite code first.", true);
+    if (!displayName) return notify("Enter a display name first.", true);
+    setStatus("Joining...");
+    try {
+      await apiJSON("/api/ponds/join", { code, display_name: displayName });
+      document.getElementById("pond-join-code").value = "";
+      document.getElementById("pond-join-name").value = "";
+      notify("Joined.");
+      refreshPondsList();
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  document.getElementById("pond-upload-browse-btn").addEventListener("click", async () => {
+    const path = await browsePath();
+    if (path) {
+      pondUploadPath = path;
+      document.getElementById("pond-upload-path").textContent = path;
+    }
+  });
+
+  document.getElementById("pond-upload-btn").addEventListener("click", async () => {
+    if (!pondUploadPath) return notify("Choose a file first.", true);
+    setStatus("Uploading...");
+    try {
+      await apiJSON(`${pondAPIBase()}/upload`, { path: pondUploadPath });
+      notify("Uploaded.");
+      refreshPondShared();
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  document.getElementById("pond-send-browse-btn").addEventListener("click", async () => {
+    const path = await browsePath();
+    if (path) {
+      pondSendPath = path;
+      document.getElementById("pond-send-path").textContent = path;
+    }
+  });
+
+  document.getElementById("pond-send-btn").addEventListener("click", async () => {
+    const toMemberID = document.getElementById("pond-send-member").value;
+    if (!pondSendPath) return notify("Choose a file first.", true);
+    if (!toMemberID) return notify("Pick a recipient first.", true);
+    setStatus("Sending...");
+    try {
+      await apiJSON(`${pondAPIBase()}/send`, { to_member_id: toMemberID, path: pondSendPath });
+      notify("Sent.");
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  // ---- Host tab ----
+
+  // settingsDirty guards the settings form against the 5s poll stomping on
+  // an edit in progress — without this, an unsaved checkbox silently
+  // reverts to the server's value the next time refreshHostStatus runs.
+  let settingsDirty = false;
+  const settingsFieldIDs = [
+    "host-set-shared", "host-set-mailroom", "host-set-invite",
+    "host-set-m2m", "host-set-cap", "host-set-expiry",
+  ];
+  settingsFieldIDs.forEach((id) => {
+    document.getElementById(id).addEventListener("input", () => {
+      settingsDirty = true;
+      document.getElementById("host-settings-dirty").classList.remove("hidden");
+    });
+  });
+
+  let lastHostStatus = null;
+
+  async function refreshHostStatus() {
+    let s;
+    try {
+      s = await apiJSON("/api/host/status");
+    } catch (err) {
+      return;
+    }
+    const createForm = document.getElementById("host-create-form");
+    const hostStatusEl = document.getElementById("host-status");
+    if (!s.hosting) {
+      createForm.classList.remove("hidden");
+      hostStatusEl.classList.add("hidden");
+      return;
+    }
+    createForm.classList.add("hidden");
+    hostStatusEl.classList.remove("hidden");
+    lastHostStatus = s;
+
+    document.getElementById("host-name").textContent = `${s.pond_name} (${s.pond_id})`;
+    document.getElementById("host-online").textContent = s.online ? "Online" : "Offline — reconnecting...";
+    const capGB = (s.settings.storage_cap_bytes / (1024 * 1024 * 1024)).toFixed(1);
+    document.getElementById("host-storage").textContent =
+      `Storage: ${fmtBytes(s.storage_used)} of ${capGB} GB`;
+
+    const list = document.getElementById("host-members-list");
+    list.innerHTML = "";
+    for (const m of s.members || []) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const admin = m.is_admin ? " (admin)" : "";
+      const accepts = m.accepts_direct ? "accepting direct sends" : "not accepting direct sends";
+      row.innerHTML = `<span class="meta">${m.display_name}${admin} — ${accepts}</span>`;
+      list.appendChild(row);
+    }
+
+    if (settingsDirty) return; // don't clobber an edit in progress
+    document.getElementById("host-set-shared").checked = s.settings.shared_enabled;
+    document.getElementById("host-set-mailroom").checked = s.settings.mailroom_enabled;
+    document.getElementById("host-set-invite").checked = s.settings.members_can_invite;
+    document.getElementById("host-set-m2m").checked = s.settings.member_to_member;
+    document.getElementById("host-set-cap").value = s.settings.storage_cap_bytes;
+    document.getElementById("host-set-expiry").value = s.settings.mailroom_expiry_days;
+  }
+
+  document.getElementById("host-create-btn").addEventListener("click", async () => {
+    const name = document.getElementById("host-create-name").value.trim();
+    if (!name) return notify("Enter a pond name first.", true);
+    setStatus("Creating pond...");
+    try {
+      await apiJSON("/api/host/create", { name });
+      notify("Pond created.");
+      refreshHostStatus();
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  document.getElementById("host-open-pond-btn").addEventListener("click", () => {
+    if (!lastHostStatus) return;
+    document.querySelector('.tab-btn[data-tab="ponds"]').classList.add("active");
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      if (b.dataset.tab !== "ponds") b.classList.remove("active");
+    });
+    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+    document.getElementById("tab-ponds").classList.add("active");
+    openPond(lastHostStatus.pond_id, lastHostStatus.pond_name, lastHostStatus.owner_member_id, "Owner", true);
+  });
+
+  document.getElementById("host-invite-btn").addEventListener("click", async () => {
+    try {
+      const r = await apiJSON("/api/host/invite", {});
+      const el = document.getElementById("host-invite-code");
+      el.textContent = r.code + " (click to copy)";
+      el.classList.remove("hidden");
+      el.onclick = () => {
+        navigator.clipboard.writeText(r.code);
+        showToast("Copied to clipboard!");
+      };
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  document.getElementById("host-save-settings-btn").addEventListener("click", async () => {
+    const settings = {
+      shared_enabled: document.getElementById("host-set-shared").checked,
+      mailroom_enabled: document.getElementById("host-set-mailroom").checked,
+      members_can_invite: document.getElementById("host-set-invite").checked,
+      member_to_member: document.getElementById("host-set-m2m").checked,
+      storage_cap_bytes: parseInt(document.getElementById("host-set-cap").value, 10) || 0,
+      mailroom_expiry_days: parseInt(document.getElementById("host-set-expiry").value, 10) || 0,
+    };
+    try {
+      await apiJSON("/api/host/settings", settings);
+      settingsDirty = false;
+      document.getElementById("host-settings-dirty").classList.add("hidden");
+      notify("Settings saved.");
+      refreshHostStatus();
+    } catch (err) {
+      notify("Error: " + err.message, true);
+    }
+  });
+
+  // Keep whatever's currently visible fresh without a manual refresh —
+  // cheap local calls, not worth wiring more SSE event types for. An open
+  // pond's own lists (shared/inbox/members) need this too, or changes made
+  // by another member never show up until you back out and reopen it.
+  setInterval(() => {
+    if (currentPondID) {
+      refreshPondShared();
+      refreshPondInbox();
+      refreshPondMembers();
+    } else if (document.getElementById("tab-ponds").classList.contains("active")) {
+      refreshPondsList();
+    }
+    if (document.getElementById("tab-host").classList.contains("active")) refreshHostStatus();
+  }, 5000);
 })();

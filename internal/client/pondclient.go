@@ -90,6 +90,12 @@ func upsertPond(dataDir string, info PondInfo) error {
 	return savePonds(dataDir, ponds)
 }
 
+// ListJoinedPonds returns every pond this device has joined, as recorded in
+// ponds.json.
+func ListJoinedPonds(dataDir string) ([]PondInfo, error) {
+	return loadPonds(dataDir)
+}
+
 // LoadPondInfo returns the saved info for pondID, or nil if this device
 // hasn't joined it.
 func LoadPondInfo(dataDir, pondID string) (*PondInfo, error) {
@@ -596,8 +602,20 @@ func PondWatchEvents(ctx context.Context, serverURL, pondID, dataDir string, onE
 		return fmt.Errorf("client.PondWatchEvents: send request: %w", err)
 	}
 
-	// The connection closing (ctx canceled, elsewhere) is what ends this
-	// loop — there's no final response to read, unlike every other op.
+	// dec.Decode below blocks on a plain stream read with no awareness of
+	// ctx — canceling ctx alone wouldn't unblock it. Watch for cancellation
+	// ourselves and force the connection closed, which does unblock it (the
+	// same fix applied to pond.Host.runOnce's equivalent blocking read).
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			quicConn.CloseWithError(0, "watch canceled")
+		case <-done:
+		}
+	}()
+
 	dec := json.NewDecoder(stream)
 	for {
 		var ev protocol.PondEvent

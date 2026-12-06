@@ -11,6 +11,8 @@
 <div class="tabs">
   <button class="tab-btn active" data-tab="send">Send</button>
   <button class="tab-btn" data-tab="receive">Receive</button>
+  <button class="tab-btn" data-tab="ponds">Ponds</button>
+  <button class="tab-btn" data-tab="host">Host</button>
 </div>
 
 <section id="tab-send" class="tab active">
@@ -21,7 +23,7 @@
     <button id="browse-file-btn" class="secondary" type="button">Browse file...</button>
     <button id="browse-folder-btn" class="secondary" type="button">Browse folder...</button>
   </div>
-  <button id="send-btn">Send</button>
+  <button id="send-btn" class="primary">Send</button>
   <div id="send-code" class="code hidden"></div>
 </section>
 
@@ -35,7 +37,87 @@
   <div class="browse-row">
     <button id="browse-outdir-btn" class="secondary" type="button">Browse...</button>
   </div>
-  <button id="recv-btn">Receive</button>
+  <button id="recv-btn" class="primary">Receive</button>
+</section>
+
+<section id="tab-ponds" class="tab">
+  <div id="ponds-join-form">
+    <label>Invite code
+      <input id="pond-join-code" type="text" placeholder="e.g. 1-blitz-banknote-clasp-appliance">
+    </label>
+    <label>Your display name
+      <input id="pond-join-name" type="text" placeholder="e.g. Alice">
+    </label>
+    <button id="pond-join-btn" class="primary">Join pond</button>
+  </div>
+
+  <div id="ponds-list"></div>
+
+  <div id="pond-detail" class="hidden">
+    <button id="pond-back-btn" class="secondary" type="button">&larr; Back to ponds</button>
+    <h2 id="pond-detail-name"></h2>
+    <div id="pond-detail-profile" class="muted"></div>
+
+    <h3>Shared folder</h3>
+    <div id="pond-shared-list"></div>
+    <div class="browse-row">
+      <button id="pond-upload-browse-btn" class="secondary" type="button">Choose file...</button>
+      <button id="pond-upload-btn" class="primary">Upload</button>
+    </div>
+    <div id="pond-upload-path" class="muted"></div>
+
+    <h3>Inbox</h3>
+    <div id="pond-inbox-list"></div>
+
+    <h3>Send to a member</h3>
+    <label>Recipient
+      <select id="pond-send-member"></select>
+    </label>
+    <div class="browse-row">
+      <button id="pond-send-browse-btn" class="secondary" type="button">Choose file...</button>
+      <button id="pond-send-btn" class="primary">Send</button>
+    </div>
+    <div id="pond-send-path" class="muted"></div>
+
+    <h3>Members</h3>
+    <div id="pond-members-list"></div>
+  </div>
+</section>
+
+<section id="tab-host" class="tab">
+  <div id="host-create-form">
+    <label>Pond name
+      <input id="host-create-name" type="text" placeholder="e.g. My Pond">
+    </label>
+    <button id="host-create-btn" class="primary">Create and host a pond</button>
+  </div>
+
+  <div id="host-status" class="hidden">
+    <h2 id="host-name"></h2>
+    <div id="host-online" class="muted"></div>
+    <div id="host-storage" class="muted"></div>
+
+    <button id="host-invite-btn" class="secondary" type="button">Create invite</button>
+    <div id="host-invite-code" class="code hidden"></div>
+    <button id="host-open-pond-btn" class="secondary" type="button">Open my pond</button>
+
+    <h3>Members</h3>
+    <div id="host-members-list"></div>
+
+    <h3>Settings</h3>
+    <label class="checkbox"><input id="host-set-shared" type="checkbox"> Shared folder enabled</label>
+    <label class="checkbox"><input id="host-set-mailroom" type="checkbox"> Mail room enabled</label>
+    <label class="checkbox"><input id="host-set-invite" type="checkbox"> Members can create invites</label>
+    <label class="checkbox"><input id="host-set-m2m" type="checkbox"> Member-to-member sends</label>
+    <label>Storage cap (bytes)
+      <input id="host-set-cap" type="text" placeholder="e.g. 10737418240">
+    </label>
+    <label>Mail room expiry (days)
+      <input id="host-set-expiry" type="text" placeholder="e.g. 30">
+    </label>
+    <button id="host-save-settings-btn" class="secondary" type="button">Save settings</button>
+    <span id="host-settings-dirty" class="muted hidden">Unsaved changes</span>
+  </div>
 </section>
 
 <div id="status"></div>
@@ -43,6 +125,7 @@
   <div class="progress-label" id="progress-label"></div>
   <progress id="progress-bar" value="0" max="100"></progress>
 </div>
+<div id="toasts"></div>
 
 <script src="/app.js"></script>
 </body>

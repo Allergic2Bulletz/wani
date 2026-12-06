@@ -11,7 +11,8 @@ package pond
 
 const SpaceShared = "shared"
 
-func inboxSpace(memberID string) string {
+// InboxSpace returns memberID's mail-room space name.
+func InboxSpace(memberID string) string {
 	return "inbox:" + memberID
 }
 
@@ -20,7 +21,7 @@ func canRead(settings Settings, space string, member Member) bool {
 	switch {
 	case space == SpaceShared:
 		return settings.SharedEnabled
-	case space == inboxSpace(member.MemberID):
+	case space == InboxSpace(member.MemberID):
 		return settings.MailroomEnabled
 	default:
 		return false

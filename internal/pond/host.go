@@ -36,6 +36,10 @@ func waitForPeerClose(ctx context.Context, conn *quic.Conn) {
 type HostEvents struct {
 	OnStatus func(msg string)
 	OnError  func(err error)
+	// OnOnlineChange reports whether the control connection to the
+	// signaling server is currently up — e.g. for a GUI's online/offline
+	// indicator. Optional.
+	OnOnlineChange func(online bool)
 }
 
 func (ev HostEvents) status(s string) {
@@ -47,6 +51,12 @@ func (ev HostEvents) status(s string) {
 func (ev HostEvents) reportError(err error) {
 	if ev.OnError != nil && err != nil {
 		ev.OnError(err)
+	}
+}
+
+func (ev HostEvents) online(online bool) {
+	if ev.OnOnlineChange != nil {
+		ev.OnOnlineChange(online)
 	}
 }
 
@@ -90,10 +100,10 @@ func (h *Host) subscribe(memberID string) (ch chan protocol.PondEvent, unsubscri
 	}
 }
 
-// notifyMember pushes ev to every events connection memberID currently has
+// NotifyMember pushes ev to every events connection memberID currently has
 // open, if any. Non-blocking: a slow or stuck subscriber never holds up the
 // delivery that triggered the notification.
-func (h *Host) notifyMember(memberID string, ev protocol.PondEvent) {
+func (h *Host) NotifyMember(memberID string, ev protocol.PondEvent) {
 	h.subsMu.Lock()
 	chans := append([]chan protocol.PondEvent(nil), h.subs[memberID]...)
 	h.subsMu.Unlock()
@@ -168,6 +178,8 @@ func (h *Host) sweepExpiredInbox() {
 }
 
 func (h *Host) runOnce(ctx context.Context) error {
+	defer h.Events.online(false)
+
 	sc, err := client.Connect(ctx, h.ServerURL)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -178,6 +190,7 @@ func (h *Host) runOnce(ctx context.Context) error {
 		return fmt.Errorf("register: %w", err)
 	}
 	h.Events.status(fmt.Sprintf("Registered pond %s — online", h.Pond.ID()))
+	h.Events.online(true)
 
 	// ReadPondIncoming blocks on a plain network read with no awareness of
 	// ctx — cancelling ctx alone wouldn't unblock it. Watch for cancellation
@@ -445,7 +458,7 @@ func (h *Host) handleHello(memberID string) protocol.PondHelloResponse {
 	if err != nil || m == nil {
 		return protocol.PondHelloResponse{OK: false, Error: "unknown member"}
 	}
-	inboxCount, err := h.Pond.Store.CountFiles(inboxSpace(memberID))
+	inboxCount, err := h.Pond.Store.CountFiles(InboxSpace(memberID))
 	if err != nil {
 		return protocol.PondHelloResponse{OK: false, Error: "internal error"}
 	}
@@ -460,68 +473,28 @@ func (h *Host) handleHello(memberID string) protocol.PondHelloResponse {
 }
 
 func (h *Host) handleMembersList() protocol.PondMembersListResponse {
-	members, err := h.Pond.Store.ListMembers()
+	members, err := h.Pond.MembersList()
 	if err != nil {
-		return protocol.PondMembersListResponse{OK: false, Error: "internal error"}
+		return protocol.PondMembersListResponse{OK: false, Error: err.Error()}
 	}
-	infos := make([]protocol.PondMemberInfo, 0, len(members))
-	for _, m := range members {
-		infos = append(infos, protocol.PondMemberInfo{
-			MemberID:      m.MemberID,
-			DisplayName:   m.DisplayName,
-			IsAdmin:       m.IsAdmin,
-			AcceptsDirect: m.AcceptsDirect,
-		})
-	}
-	return protocol.PondMembersListResponse{OK: true, Members: infos}
+	return protocol.PondMembersListResponse{OK: true, Members: members}
 }
 
 // handleInboxAck marks an inbox item delivered after a successful download:
 // the caller must already own the item (it's in their own inbox space).
 func (h *Host) handleInboxAck(memberID string, req protocol.PondRequest) protocol.PondInboxAckResponse {
-	f, err := h.inboxFileForMember(memberID, req.FileID)
-	if err != nil {
+	if err := h.Pond.InboxAck(memberID, req.FileID); err != nil {
 		return protocol.PondInboxAckResponse{OK: false, Error: err.Error()}
-	}
-	if err := h.deleteStoredFile(*f); err != nil {
-		return protocol.PondInboxAckResponse{OK: false, Error: "internal error"}
 	}
 	return protocol.PondInboxAckResponse{OK: true}
 }
 
 // handleInboxDecline deletes an inbox item without it ever being downloaded.
 func (h *Host) handleInboxDecline(memberID string, req protocol.PondRequest) protocol.PondInboxDeclineResponse {
-	f, err := h.inboxFileForMember(memberID, req.FileID)
-	if err != nil {
+	if err := h.Pond.InboxDecline(memberID, req.FileID); err != nil {
 		return protocol.PondInboxDeclineResponse{OK: false, Error: err.Error()}
 	}
-	if err := h.deleteStoredFile(*f); err != nil {
-		return protocol.PondInboxDeclineResponse{OK: false, Error: "internal error"}
-	}
 	return protocol.PondInboxDeclineResponse{OK: true}
-}
-
-// inboxFileForMember looks up fileID and confirms it's in memberID's own
-// inbox — a member can only ack/decline their own mail.
-func (h *Host) inboxFileForMember(memberID, fileID string) (*File, error) {
-	f, err := h.Pond.Store.GetFile(fileID)
-	if err != nil {
-		return nil, fmt.Errorf("internal error")
-	}
-	if f == nil {
-		return nil, fmt.Errorf("file not found")
-	}
-	if f.Space != inboxSpace(memberID) {
-		return nil, fmt.Errorf("not permitted")
-	}
-	return f, nil
-}
-
-func (h *Host) deleteStoredFile(f File) error {
-	if err := os.Remove(filepath.Join(h.Pond.BlobsDir(), f.FileID)); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return h.Pond.Store.DeleteFile(f.FileID)
 }
 
 // handleEvents keeps stream open, writing a JSON line for every event
@@ -544,129 +517,51 @@ func (h *Host) handleEvents(ctx context.Context, stream *quic.Stream, memberID s
 }
 
 func (h *Host) handleFilesList(memberID string, req protocol.PondRequest) protocol.PondFilesListResponse {
-	member, err := h.Pond.Store.GetMember(memberID)
-	if err != nil || member == nil {
-		return protocol.PondFilesListResponse{OK: false, Error: "unknown member"}
-	}
-	space := req.Space
-	if space == "" {
-		space = SpaceShared
-	}
-	if !canRead(h.Pond.Settings, space, *member) {
-		return protocol.PondFilesListResponse{OK: false, Error: "not permitted"}
-	}
-
-	files, err := h.Pond.Store.ListFiles(space)
+	files, err := h.Pond.FilesList(memberID, req.Space)
 	if err != nil {
-		return protocol.PondFilesListResponse{OK: false, Error: "internal error"}
+		return protocol.PondFilesListResponse{OK: false, Error: err.Error()}
 	}
-	infos := make([]protocol.PondFileInfo, 0, len(files))
-	for _, f := range files {
-		uploaderName := f.UploaderID
-		if uploader, err := h.Pond.Store.GetMember(f.UploaderID); err == nil && uploader != nil {
-			uploaderName = uploader.DisplayName
-		}
-		infos = append(infos, protocol.PondFileInfo{
-			ID:           f.FileID,
-			Name:         f.Name,
-			Size:         f.Size,
-			UploaderName: uploaderName,
-			CreatedAt:    f.CreatedAt.Unix(),
-		})
-	}
-	return protocol.PondFilesListResponse{OK: true, Files: infos}
+	return protocol.PondFilesListResponse{OK: true, Files: files}
 }
 
 // handleUpload checks permissions and the storage cap, acks before any
 // bytes move (per the MVP plan: exceeding the cap must be rejected before
-// data moves), then receives and verifies the blob.
+// data moves), then receives and verifies the blob — the stream-specific
+// ack/byte-receiving steps live here; the permission/cap checks and the
+// actual storing are shared with the GUI's in-process host-self uploads
+// via *Pond's CheckUpload/StoreUploadedBlob.
 func (h *Host) handleUpload(stream *quic.Stream, memberID string, req protocol.PondRequest) error {
 	ack := func(ok bool, errMsg string) error {
 		return json.NewEncoder(stream).Encode(protocol.PondUploadAck{OK: ok, Error: errMsg})
 	}
 
-	member, err := h.Pond.Store.GetMember(memberID)
-	if err != nil || member == nil {
-		return ack(false, "unknown member")
-	}
-
-	target := req.Target
-	if target == "" {
-		target = protocol.UploadTargetShared
-	}
-
-	var space string
-	switch target {
-	case protocol.UploadTargetShared:
-		if !canWrite(h.Pond.Settings, SpaceShared, *member) {
-			return ack(false, "shared folder is disabled")
-		}
-		space = SpaceShared
-	case protocol.UploadTargetMember:
-		recipient, err := h.Pond.Store.GetMember(req.ToMemberID)
-		if err != nil || recipient == nil {
-			return ack(false, "unknown recipient")
-		}
-		if ok, reason := canSendToMember(h.Pond.Settings, *recipient); !ok {
-			return ack(false, reason)
-		}
-		space = inboxSpace(req.ToMemberID)
-	default:
-		return ack(false, "invalid upload target")
-	}
-
-	name, err := sanitizeFileName(req.Name)
+	space, name, err := h.Pond.CheckUpload(memberID, req.Target, req.ToMemberID, req.Name, req.Size)
 	if err != nil {
-		return ack(false, "invalid file name")
+		return ack(false, err.Error())
 	}
-	if req.Size < 0 {
-		return ack(false, "invalid size")
-	}
-	used, err := h.Pond.Store.TotalStorageUsed()
-	if err != nil {
-		return ack(false, "internal error")
-	}
-	if used+req.Size > h.Pond.Settings.StorageCapBytes {
-		return ack(false, "storage cap exceeded")
-	}
-
 	if err := ack(true, ""); err != nil {
 		return fmt.Errorf("send ack: %w", err)
 	}
 
-	fileID, err := newFileID()
+	fileID, err := h.Pond.StoreUploadedBlob(space, name, req.Size, req.XXHash, memberID, stream)
 	if err != nil {
-		return fmt.Errorf("file id: %w", err)
-	}
-	if err := receiveBlob(h.Pond.BlobsDir(), fileID, req.Size, req.XXHash, stream); err != nil {
 		_ = json.NewEncoder(stream).Encode(protocol.PondUploadResult{OK: false, Error: "upload failed: " + err.Error()})
-		return fmt.Errorf("receive blob: %w", err)
+		return fmt.Errorf("store blob: %w", err)
 	}
 
-	now := time.Now()
-	if err := h.Pond.Store.AddFile(File{
-		FileID:     fileID,
-		Space:      space,
-		Name:       name,
-		Size:       req.Size,
-		XXHash:     req.XXHash,
-		UploaderID: memberID,
-		CreatedAt:  now,
-		ExpiresAt:  now,
-		State:      "stored",
-	}); err != nil {
-		return fmt.Errorf("record file: %w", err)
-	}
-
-	if target == protocol.UploadTargetMember {
-		h.notifyMember(req.ToMemberID, protocol.PondEvent{
+	if req.Target == protocol.UploadTargetMember {
+		uploaderName := memberID
+		if m, err := h.Pond.Store.GetMember(memberID); err == nil && m != nil {
+			uploaderName = m.DisplayName
+		}
+		h.NotifyMember(req.ToMemberID, protocol.PondEvent{
 			Type: protocol.PondEventInbox,
 			File: &protocol.PondFileInfo{
 				ID:           fileID,
 				Name:         name,
 				Size:         req.Size,
-				UploaderName: member.DisplayName,
-				CreatedAt:    now.Unix(),
+				UploaderName: uploaderName,
+				CreatedAt:    time.Now().Unix(),
 			},
 		})
 	}
@@ -679,26 +574,15 @@ func (h *Host) handleDownload(stream *quic.Stream, memberID string, req protocol
 		return json.NewEncoder(stream).Encode(resp)
 	}
 
-	member, err := h.Pond.Store.GetMember(memberID)
-	if err != nil || member == nil {
-		return ack(protocol.PondDownloadAck{OK: false, Error: "unknown member"})
-	}
-	f, err := h.Pond.Store.GetFile(req.FileID)
+	f, err := h.Pond.ResolveDownload(memberID, req.FileID)
 	if err != nil {
-		return ack(protocol.PondDownloadAck{OK: false, Error: "internal error"})
+		return ack(protocol.PondDownloadAck{OK: false, Error: err.Error()})
 	}
-	if f == nil {
-		return ack(protocol.PondDownloadAck{OK: false, Error: "file not found"})
-	}
-	if !canRead(h.Pond.Settings, f.Space, *member) {
-		return ack(protocol.PondDownloadAck{OK: false, Error: "not permitted"})
-	}
-
 	if err := ack(protocol.PondDownloadAck{OK: true, Name: f.Name, Size: f.Size, XXHash: f.XXHash}); err != nil {
 		return fmt.Errorf("send ack: %w", err)
 	}
 
-	src, err := os.Open(filepath.Join(h.Pond.BlobsDir(), f.FileID))
+	src, err := h.Pond.OpenBlob(f.FileID)
 	if err != nil {
 		return fmt.Errorf("open blob: %w", err)
 	}
@@ -711,26 +595,8 @@ func (h *Host) handleDownload(stream *quic.Stream, memberID string, req protocol
 }
 
 func (h *Host) handleDelete(memberID string, req protocol.PondRequest) protocol.PondDeleteResponse {
-	member, err := h.Pond.Store.GetMember(memberID)
-	if err != nil || member == nil {
-		return protocol.PondDeleteResponse{OK: false, Error: "unknown member"}
-	}
-	f, err := h.Pond.Store.GetFile(req.FileID)
-	if err != nil {
-		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
-	}
-	if f == nil {
-		return protocol.PondDeleteResponse{OK: false, Error: "file not found"}
-	}
-	if !canDelete(h.Pond.Settings, *member, *f) {
-		return protocol.PondDeleteResponse{OK: false, Error: "not permitted"}
-	}
-
-	if err := os.Remove(filepath.Join(h.Pond.BlobsDir(), f.FileID)); err != nil && !os.IsNotExist(err) {
-		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
-	}
-	if err := h.Pond.Store.DeleteFile(f.FileID); err != nil {
-		return protocol.PondDeleteResponse{OK: false, Error: "internal error"}
+	if err := h.Pond.Delete(memberID, req.FileID); err != nil {
+		return protocol.PondDeleteResponse{OK: false, Error: err.Error()}
 	}
 	return protocol.PondDeleteResponse{OK: true}
 }

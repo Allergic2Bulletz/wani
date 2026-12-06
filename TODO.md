@@ -34,6 +34,42 @@ connections. Regression test: `internal/server/pond_connect_race_test.go`
 (confirmed it reproduces the exact panic/race against the old code, and
 passes cleanly under `-race` against the fix).
 
+## M5 GUI feedback (2026-12-06, from real testing)
+
+Real bugs found and fixed during M5 testing: `pond watch`/the GUI's background
+watch connections could hang on shutdown (same class of bug as M3/M4's
+close-too-early fixes — `PondWatchEvents` didn't tie its blocking read to
+`ctx` cancellation); the Host status API's `storage_used` field used
+`omitempty`, so an empty pond (0 bytes) silently dropped the field and the
+page showed "NaN MB" instead of "0 B"; an open pond's Shared/Inbox/Members
+lists never refreshed on their own (only the top-level Ponds/Host tabs
+polled), so another member's changes didn't show up until you backed out
+and reopened the pond; "Send to a member" listed yourself as a valid
+recipient; and the settings form would silently revert an unsaved edit
+after ~5s because the background poll kept overwriting it.
+
+- [x] The hosting device's own pond didn't show up under its own "Ponds"
+      tab, and had no way to use the shared folder or mail room as a normal
+      member. Fixed (2026-12-06): `internal/pond/host.go`'s network
+      handlers were refactored into plain `*Pond` methods
+      (`internal/pond/actions.go`) with no network code in them, so the
+      GUI's new `/api/host/self/*` endpoints can call the exact same logic
+      in-process — the host now has an "Open my pond" button that reuses
+      the normal Ponds-tab view. Deliberately *not* implemented by having
+      the host dial itself over the network (NAT hairpinning to your own
+      public IP is unreliable); see `docs/mvp/` for the fuller writeup once
+      written.
+
+Remaining UX polish, explicitly deferred (function over form per the owner):
+- [ ] Per-space shared-folder toggles (separately disable upload / download /
+      visibility, rather than one on/off switch) so "shared folder disabled"
+      doesn't read as an all-or-nothing wall.
+- [ ] A toast/confirmation for every pond action was added in the first round
+      of fixes; revisit after more real use to see what's still missed.
+- [ ] "Unsaved changes" text next to Save Settings was added to stop the
+      silent revert; consider disabling the Save button until something's
+      actually changed, or auto-saving on blur, instead.
+
 ## Future Considerations
 
 ### UDP Buffer Sizing (quic-go + pion/ice Architecture Limitation)
