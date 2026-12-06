@@ -54,21 +54,38 @@ after ~5s because the background poll kept overwriting it.
       handlers were refactored into plain `*Pond` methods
       (`internal/pond/actions.go`) with no network code in them, so the
       GUI's new `/api/host/self/*` endpoints can call the exact same logic
-      in-process — the host now has an "Open my pond" button that reuses
-      the normal Ponds-tab view. Deliberately *not* implemented by having
-      the host dial itself over the network (NAT hairpinning to your own
-      public IP is unreliable); see `docs/mvp/` for the fuller writeup once
-      written.
+      in-process. Deliberately *not* implemented by having the host dial
+      itself over the network (NAT hairpinning to your own public IP is
+      unreliable).
+- [x] First version of the above put the host's own pond behind a separate
+      "Open my pond" button on the Host tab, reachable only from there —
+      which meant Back took you to the Host tab instead of the Ponds list,
+      and (the real bug) that back-button code path skipped re-showing the
+      join form and ponds list, so returning to the Ponds tab afterward
+      showed nothing at all. Fixed by unifying: the host's own pond is now
+      just another row in the normal Ponds list (`pondRow` in `app.js`),
+      opened and closed exactly like any joined pond, so there's no
+      special-cased navigation left to go wrong.
 
 Remaining UX polish, explicitly deferred (function over form per the owner):
-- [ ] Per-space shared-folder toggles (separately disable upload / download /
-      visibility, rather than one on/off switch) so "shared folder disabled"
-      doesn't read as an all-or-nothing wall.
 - [ ] A toast/confirmation for every pond action was added in the first round
       of fixes; revisit after more real use to see what's still missed.
 - [ ] "Unsaved changes" text next to Save Settings was added to stop the
       silent revert; consider disabling the Save button until something's
       actually changed, or auto-saving on blur, instead.
+- [ ] Near-term: progress bar for pond uploads/downloads. Today they're
+      synchronous HTTP calls with no feedback beyond the final
+      toast — fine for the small files tested so far, but needs the same
+      broker/SSE progress-event treatment Send/Receive already has once
+      larger pond files are common.
+- [ ] Long-term: per-space shared-folder toggles (separately disable upload /
+      download / visibility, rather than one on/off switch) so "shared
+      folder disabled" doesn't read as an all-or-nothing wall — today even
+      the admin can't download an already-stored file while the shared
+      folder is disabled.
+- [ ] Long-term: show pond settings to members for transparency. The data
+      already reaches them (`PondHelloResponse`/`PondJoinResponse` include
+      `Settings`), it's just not surfaced in the Ponds-tab UI yet.
 
 ## Future Considerations
 

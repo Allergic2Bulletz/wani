@@ -25,6 +25,7 @@ type hostStatusResponse struct {
 	PondName      string                    `json:"pond_name,omitempty"`
 	Online        bool                      `json:"online,omitempty"`
 	OwnerMemberID string                    `json:"owner_member_id,omitempty"`
+	InboxCount    int                       `json:"inbox_count"`
 	Members       []protocol.PondMemberInfo `json:"members,omitempty"`
 	StorageUsed   int64                     `json:"storage_used"`
 	Settings      protocol.PondSettings     `json:"settings,omitempty"`
@@ -59,10 +60,15 @@ func (s *Server) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "device key: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	inboxCount, err := p.Store.CountFiles(pond.InboxSpace(owner.Fingerprint()))
+	if err != nil {
+		http.Error(w, "inbox count: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	json.NewEncoder(w).Encode(hostStatusResponse{ //nolint:errcheck
 		Hosting: true, PondID: p.ID(), PondName: p.Name, Online: online,
-		OwnerMemberID: owner.Fingerprint(),
-		Members:       members, StorageUsed: used, Settings: p.Settings,
+		OwnerMemberID: owner.Fingerprint(), InboxCount: inboxCount,
+		Members: members, StorageUsed: used, Settings: p.Settings,
 	})
 }
 

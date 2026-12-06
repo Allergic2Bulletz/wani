@@ -207,23 +207,49 @@
 
   async function refreshPondsList() {
     if (currentPondID) return; // detail view owns the screen for now
+    const list = document.getElementById("ponds-list");
+    list.innerHTML = "";
+
+    // The pond this device hosts (if any) is just another row here — same
+    // list, same click-to-open, same back button — rather than a special
+    // path reachable only from the Host tab.
+    let hostStatus = null;
+    try {
+      hostStatus = await apiJSON("/api/host/status");
+    } catch (err) {
+      hostStatus = null;
+    }
+    if (hostStatus && hostStatus.hosting) {
+      list.appendChild(
+        pondRow(hostStatus.pond_name, "Owner (hosting)", hostStatus.online, hostStatus.inbox_count, () =>
+          openPond(hostStatus.pond_id, hostStatus.pond_name, hostStatus.owner_member_id, "Owner", true)
+        )
+      );
+    }
+
     let ponds;
     try {
       ponds = await apiJSON("/api/ponds");
     } catch (err) {
-      return;
+      ponds = [];
     }
-    const list = document.getElementById("ponds-list");
-    list.innerHTML = "";
     for (const p of ponds) {
-      const row = document.createElement("div");
-      row.className = "pond-row";
-      const dot = `<span class="dot ${p.online ? "online" : "offline"}"></span>`;
-      const badge = p.inbox_count > 0 ? `<span class="badge">${p.inbox_count}</span>` : "";
-      row.innerHTML = `<span>${dot}${p.pond_name} — ${p.display_name}</span>${badge}`;
-      row.addEventListener("click", () => openPond(p.pond_id, p.pond_name, p.member_id, p.display_name));
-      list.appendChild(row);
+      list.appendChild(
+        pondRow(p.pond_name, p.display_name, p.online, p.inbox_count, () =>
+          openPond(p.pond_id, p.pond_name, p.member_id, p.display_name, false)
+        )
+      );
     }
+  }
+
+  function pondRow(pondName, who, online, inboxCount, onClick) {
+    const row = document.createElement("div");
+    row.className = "pond-row";
+    const dot = `<span class="dot ${online ? "online" : "offline"}"></span>`;
+    const badge = inboxCount > 0 ? `<span class="badge">${inboxCount}</span>` : "";
+    row.innerHTML = `<span>${dot}${pondName} — ${who}</span>${badge}`;
+    row.addEventListener("click", onClick);
+    return row;
   }
 
   async function openPond(pondID, pondName, memberID, displayName, selfMode) {
@@ -244,15 +270,10 @@
   }
 
   document.getElementById("pond-back-btn").addEventListener("click", () => {
-    const wasHostSelf = isHostSelf;
     currentPondID = null;
     currentMemberID = null;
     isHostSelf = false;
     document.getElementById("pond-detail").classList.add("hidden");
-    if (wasHostSelf) {
-      document.querySelector('.tab-btn[data-tab="host"]').click();
-      return;
-    }
     document.getElementById("ponds-join-form").classList.remove("hidden");
     document.getElementById("ponds-list").classList.remove("hidden");
     refreshPondsList();
@@ -428,8 +449,6 @@
     });
   });
 
-  let lastHostStatus = null;
-
   async function refreshHostStatus() {
     let s;
     try {
@@ -446,7 +465,6 @@
     }
     createForm.classList.add("hidden");
     hostStatusEl.classList.remove("hidden");
-    lastHostStatus = s;
 
     document.getElementById("host-name").textContent = `${s.pond_name} (${s.pond_id})`;
     document.getElementById("host-online").textContent = s.online ? "Online" : "Offline — reconnecting...";
@@ -485,17 +503,6 @@
     } catch (err) {
       notify("Error: " + err.message, true);
     }
-  });
-
-  document.getElementById("host-open-pond-btn").addEventListener("click", () => {
-    if (!lastHostStatus) return;
-    document.querySelector('.tab-btn[data-tab="ponds"]').classList.add("active");
-    document.querySelectorAll(".tab-btn").forEach((b) => {
-      if (b.dataset.tab !== "ponds") b.classList.remove("active");
-    });
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    document.getElementById("tab-ponds").classList.add("active");
-    openPond(lastHostStatus.pond_id, lastHostStatus.pond_name, lastHostStatus.owner_member_id, "Owner", true);
   });
 
   document.getElementById("host-invite-btn").addEventListener("click", async () => {
