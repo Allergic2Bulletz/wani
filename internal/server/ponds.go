@@ -25,7 +25,14 @@ type PondRegistry struct {
 	mu         sync.Mutex
 	conns      map[string]*websocket.Conn // pondID -> control connection
 	connToPond map[*websocket.Conn]string
-	invites    map[string]*pondInvite // nameplate -> invite
+	// connMu holds one write mutex per control connection — gorilla/websocket
+	// panics on concurrent writes to the same *websocket.Conn, and a pond's
+	// control connection is written to both by its own goroutine (acking its
+	// own requests) and by every other member's goroutine that connects to
+	// it (pond_incoming notifications), so it needs the same per-connection
+	// locking Session already does for its sender/receiver connections.
+	connMu  map[*websocket.Conn]*sync.Mutex
+	invites map[string]*pondInvite // nameplate -> invite
 }
 
 // NewPondRegistry creates an empty PondRegistry.
@@ -33,6 +40,7 @@ func NewPondRegistry() *PondRegistry {
 	return &PondRegistry{
 		conns:      make(map[string]*websocket.Conn),
 		connToPond: make(map[*websocket.Conn]string),
+		connMu:     make(map[*websocket.Conn]*sync.Mutex),
 		invites:    make(map[string]*pondInvite),
 	}
 }
@@ -46,6 +54,9 @@ func (r *PondRegistry) Register(pondID string, conn *websocket.Conn) {
 	defer r.mu.Unlock()
 	r.conns[pondID] = conn
 	r.connToPond[conn] = pondID
+	if _, ok := r.connMu[conn]; !ok {
+		r.connMu[conn] = &sync.Mutex{}
+	}
 }
 
 // Unregister removes conn's pond registration, e.g. on disconnect. Only
@@ -59,9 +70,29 @@ func (r *PondRegistry) Unregister(conn *websocket.Conn) {
 		return
 	}
 	delete(r.connToPond, conn)
+	delete(r.connMu, conn)
 	if r.conns[pondID] == conn {
 		delete(r.conns, pondID)
 	}
+}
+
+// WriteJSON writes v to conn, serialized against any other write to that
+// same connection going through this registry. Every write to a pond
+// control connection — whether from the pond's own goroutine or from a
+// member's goroutine notifying it — must go through this, not conn.WriteJSON
+// directly.
+func (r *PondRegistry) WriteJSON(conn *websocket.Conn, v any) error {
+	r.mu.Lock()
+	mu, ok := r.connMu[conn]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.connMu[conn] = mu
+	}
+	r.mu.Unlock()
+
+	mu.Lock()
+	defer mu.Unlock()
+	return conn.WriteJSON(v)
 }
 
 // Lookup returns the control connection currently registered for pondID.

@@ -108,7 +108,7 @@ func (s *Server) handlePondRegister(conn *websocket.Conn, pondID string) error {
 		return fmt.Errorf("pond_register: missing code")
 	}
 	s.ponds.Register(pondID, conn)
-	return conn.WriteJSON(protocol.SignalMessage{Type: protocol.MsgPondRegistered})
+	return s.ponds.WriteJSON(conn, protocol.SignalMessage{Type: protocol.MsgPondRegistered})
 }
 
 // handlePondInviteCreate allocates an invite nameplate for the pond
@@ -128,7 +128,7 @@ func (s *Server) handlePondInviteCreate(conn *websocket.Conn, pondID string) err
 		return fmt.Errorf("pond_offline")
 	}
 	nameplate := s.ponds.CreateInvite(pondID)
-	return conn.WriteJSON(protocol.SignalMessage{
+	return s.ponds.WriteJSON(conn, protocol.SignalMessage{
 		Type: protocol.MsgPondInviteCreated,
 		Code: nameplate,
 	})
@@ -168,7 +168,7 @@ func (s *Server) handlePondConnect(conn *websocket.Conn, code string) error {
 	}); err != nil {
 		return fmt.Errorf("pond_connect: notify member: %w", err)
 	}
-	if err := pondConn.WriteJSON(protocol.SignalMessage{
+	if err := s.ponds.WriteJSON(pondConn, protocol.SignalMessage{
 		Type:      protocol.MsgPondIncoming,
 		Code:      sessionCode,
 		Kind:      kind,

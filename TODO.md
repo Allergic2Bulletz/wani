@@ -17,6 +17,23 @@
 - [ ] Investigate how we use multiplexing
 - [ ] Shorten long filenames for nested folders etc.
 
+## Signaling server crash fixed (2026-12-06)
+
+Found via a server log review (not a user report): `concurrent write to
+websocket connection` panic in `handlePondConnect`. The GUI's background
+per-pond watch loops made many members' `pond_connect` requests land close
+together, and that handler wrote to the *pond's* control connection from
+whichever member's goroutine happened to be handling the request, with no
+lock — gorilla/websocket panics (and, confirmed with `-race`, is a real
+data race) on concurrent writes to one connection. `net/http` recovers the
+panic per-connection, so it didn't crash the whole server, but it did drop
+whatever connection hit it. Fixed by giving `PondRegistry` a per-connection
+write mutex (`internal/server/ponds.go`'s new `WriteJSON` method), the same
+pattern `Session` already used correctly for its own sender/receiver
+connections. Regression test: `internal/server/pond_connect_race_test.go`
+(confirmed it reproduces the exact panic/race against the old code, and
+passes cleanly under `-race` against the fix).
+
 ## Future Considerations
 
 ### UDP Buffer Sizing (quic-go + pion/ice Architecture Limitation)
