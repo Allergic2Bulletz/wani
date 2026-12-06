@@ -166,6 +166,25 @@ func (s *Server) URL() string {
 	return fmt.Sprintf("http://%s/#token=%s", s.Addr(), s.token)
 }
 
+// requestCtx returns a context canceled when either the HTTP request ends
+// or the server is shutting down. Pond operations dial out over ICE/QUIC
+// and can block for up to 60s setting that up (see dialPondMutualTLS);
+// http.Server.Shutdown does not cancel in-flight requests' contexts on its
+// own, so without this, closing the app while one of those calls is in
+// flight makes Shutdown wait out Stop's own deadline and return a
+// confusing "context deadline exceeded" instead of exiting promptly.
+func (s *Server) requestCtx(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	go func() {
+		select {
+		case <-s.bgCtx.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // withAuth rejects any /api/ call that doesn't carry the correct token, so a
 // page in another browser tab can't drive this instance's transfers.
 func (s *Server) withAuth(h http.HandlerFunc) http.HandlerFunc {

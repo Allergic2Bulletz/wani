@@ -124,7 +124,9 @@ func (s *Server) handleHostInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	reqCtx, reqCancel := s.requestCtx(r)
+	defer reqCancel()
+	ctx, cancel := context.WithTimeout(reqCtx, 30*time.Second)
 	defer cancel()
 	sc, err := client.Connect(ctx, s.opts.ServerURL)
 	if err != nil {

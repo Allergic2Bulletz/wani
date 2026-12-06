@@ -48,7 +48,9 @@ func (s *Server) handlePondJoin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing code or display name", http.StatusBadRequest)
 		return
 	}
-	info, err := client.JoinPond(r.Context(), s.opts.ServerURL, req.Code, req.DisplayName, s.opts.DataDir)
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	info, err := client.JoinPond(ctx, s.opts.ServerURL, req.Code, req.DisplayName, s.opts.DataDir)
 	if err != nil {
 		http.Error(w, "join: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -61,7 +63,9 @@ func (s *Server) handlePondJoin(w http.ResponseWriter, r *http.Request) {
 // profile" view — and updates this pond's cached status.
 func (s *Server) handlePondHello(w http.ResponseWriter, r *http.Request) {
 	pondID := r.PathValue("pondID")
-	resp, err := client.ConnectPond(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir)
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	resp, err := client.ConnectPond(ctx, s.opts.ServerURL, pondID, s.opts.DataDir)
 	if err != nil {
 		s.setOnline(pondID, false)
 		http.Error(w, "hello: "+err.Error(), http.StatusInternalServerError)
@@ -75,7 +79,9 @@ func (s *Server) handlePondHello(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePondMembers(w http.ResponseWriter, r *http.Request) {
 	pondID := r.PathValue("pondID")
-	members, err := client.PondMembersList(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir)
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	members, err := client.PondMembersList(ctx, s.opts.ServerURL, pondID, s.opts.DataDir)
 	if err != nil {
 		http.Error(w, "members: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -87,12 +93,14 @@ func (s *Server) handlePondMembers(w http.ResponseWriter, r *http.Request) {
 // default) or the caller's own inbox (?space=inbox).
 func (s *Server) handlePondFiles(w http.ResponseWriter, r *http.Request) {
 	pondID := r.PathValue("pondID")
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
 	var files []protocol.PondFileInfo
 	var err error
 	if r.URL.Query().Get("space") == "inbox" {
-		files, err = client.PondInboxList(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir)
+		files, err = client.PondInboxList(ctx, s.opts.ServerURL, pondID, s.opts.DataDir)
 	} else {
-		files, err = client.PondFilesList(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, "shared")
+		files, err = client.PondFilesList(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, "shared")
 	}
 	if err != nil {
 		http.Error(w, "files: "+err.Error(), http.StatusInternalServerError)
@@ -116,7 +124,9 @@ func (s *Server) handlePondUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing path", http.StatusBadRequest)
 		return
 	}
-	fileID, err := client.PondUpload(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.Path, nil)
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	fileID, err := client.PondUpload(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.Path, nil)
 	if err != nil {
 		http.Error(w, "upload: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -136,7 +146,9 @@ func (s *Server) handlePondSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing recipient or path", http.StatusBadRequest)
 		return
 	}
-	fileID, err := client.PondSendToMember(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.ToMemberID, req.Path, nil)
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	fileID, err := client.PondSendToMember(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.ToMemberID, req.Path, nil)
 	if err != nil {
 		http.Error(w, "send: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -161,7 +173,9 @@ func (s *Server) handlePondDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "downloads dir: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := client.PondDownload(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID, outDir, nil); err != nil {
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	if err := client.PondDownload(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID, outDir, nil); err != nil {
 		http.Error(w, "download: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -175,7 +189,9 @@ func (s *Server) handlePondDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing file id", http.StatusBadRequest)
 		return
 	}
-	if err := client.PondDelete(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	if err := client.PondDelete(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
 		http.Error(w, "delete: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -196,11 +212,13 @@ func (s *Server) handlePondInboxAccept(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "downloads dir: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := client.PondDownload(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID, outDir, nil); err != nil {
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	if err := client.PondDownload(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID, outDir, nil); err != nil {
 		http.Error(w, "download: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if err := client.PondInboxAck(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
+	if err := client.PondInboxAck(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
 		http.Error(w, "downloaded, but failed to acknowledge: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -215,7 +233,9 @@ func (s *Server) handlePondInboxDecline(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "missing file id", http.StatusBadRequest)
 		return
 	}
-	if err := client.PondInboxDecline(r.Context(), s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
+	ctx, cancel := s.requestCtx(r)
+	defer cancel()
+	if err := client.PondInboxDecline(ctx, s.opts.ServerURL, pondID, s.opts.DataDir, req.FileID); err != nil {
 		http.Error(w, "decline: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
