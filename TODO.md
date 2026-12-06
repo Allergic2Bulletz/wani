@@ -40,4 +40,17 @@ Today the signaling server is reached over plain `ws://`. This is unrelated to t
 ### Portable vs Global
 If we make an installer, or on the first run of the app, decide whether to store stuff in the same folder as the executable or in somewhere like "Roaming"
 
+### CLI flag ordering gotcha (`-name`, `-out`) (M2/M3, 2026-12-05)
+
+Go's `flag` package stops parsing flags at the first positional argument — it
+does not interleave flags and positional args. This has bitten real testing
+twice: `pond join -name Alice <code>` and `pond get -out <dir> <pondID>
+<fileID>` both require the flag to come *before* the positional arguments,
+or it's silently ignored / misparsed (e.g. `-out` left at its default, the
+current directory, which once caused a test file to be silently
+overwritten). Leaving this documented rather than fixing it now; worth
+centralizing argument parsing in `cmd/wani-client/` (see the existing TODO
+on cross-platform CLI argument parsing above) when there's time to do it
+properly rather than patching each command one at a time.
+
 ### Set alternate directories/drives for Pond storage
