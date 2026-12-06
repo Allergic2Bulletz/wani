@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"time"
 
@@ -51,11 +52,12 @@ func (s *Session) writeToReceiver(v interface{}) error {
 	return s.receiverConn.WriteJSON(v)
 }
 
-// SessionStore manages active signaling sessions indexed by pairing code.
+// SessionStore manages active signaling sessions indexed by nameplate — the
+// short number the server allocates; it never sees the rest of the pairing code.
 type SessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
-	// connToCode maps a connection back to its pairing code for O(1) relay routing.
+	// connToCode maps a connection back to its nameplate for O(1) relay routing.
 	connToCode map[*websocket.Conn]string
 	// connToSide maps a connection to its role within the session.
 	connToSide map[*websocket.Conn]connSide
@@ -70,18 +72,26 @@ func NewSessionStore() *SessionStore {
 	}
 }
 
-// CreateSender stores a new session for the sender connection and returns the session.
-func (ss *SessionStore) CreateSender(code string, conn *websocket.Conn) *Session {
+// CreateSender allocates the smallest unused positive-integer nameplate,
+// stores a new session for the sender connection under it, and returns both.
+func (ss *SessionStore) CreateSender(conn *websocket.Conn) (nameplate string, session *Session) {
 	s := &Session{
 		senderConn: conn,
 		expiresAt:  time.Now().Add(sessionTTL),
 	}
 	ss.mu.Lock()
-	ss.sessions[code] = s
-	ss.connToCode[conn] = code
+	defer ss.mu.Unlock()
+	for n := 1; ; n++ {
+		candidate := strconv.Itoa(n)
+		if _, exists := ss.sessions[candidate]; !exists {
+			nameplate = candidate
+			break
+		}
+	}
+	ss.sessions[nameplate] = s
+	ss.connToCode[conn] = nameplate
 	ss.connToSide[conn] = sideSender
-	ss.mu.Unlock()
-	return s
+	return nameplate, s
 }
 
 // AddReceiver attaches a receiver connection to an existing session.

@@ -4,18 +4,18 @@ Peer-to-peer file transfer. Direct connections via NAT hole punching, relay fall
 
 ```
 Sender:    wani-client send ./files
-           → Pairing code: dance-anytime-chief-bubbling
+           → Pairing code: 7-dance-anytime-chief-bubbling
 
-Receiver:  wani-client receive dance-anytime-chief-bubbling
+Receiver:  wani-client receive 7-dance-anytime-chief-bubbling
 ```
 
 Same 19 files (128.8 MB) transferred between the same two machines on different networks.
 
 ## How It Works
 
-1. Sender connects to a signaling server, gets a 4-word pairing code
-2. Receiver enters the code — both peers complete a [SPAKE2](https://datatracker.ietf.org/doc/rfc9382/) key exchange through the server
-3. The server relays opaque blobs but **never learns the pairing code or the derived key**
+1. Sender connects to a signaling server, which hands out a short nameplate (e.g. "7"); the sender generates 4 words locally and shows the full code
+2. Receiver enters the code; only the nameplate is sent back to the server — both peers complete a [SPAKE2](https://datatracker.ietf.org/doc/rfc9382/) key exchange (keyed on the full code) through the server
+3. The server relays opaque blobs but **never learns the 4 words, the full pairing code, or the derived key**
 4. [ICE](https://datatracker.ietf.org/doc/rfc8445/) negotiates the best path: direct UDP (NAT hole punching) → TURN relay → TCP relay
 5. [QUIC](https://datatracker.ietf.org/doc/rfc9000/) connection established over the selected path — TLS 1.3 encrypted, multiplexed, reliable
 6. Files stream directly between peers with per-file integrity checks (xxHash-64)

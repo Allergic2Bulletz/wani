@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wani</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<h1>Wani</h1>
+
+<div class="tabs">
+  <button class="tab-btn active" data-tab="send">Send</button>
+  <button class="tab-btn" data-tab="receive">Receive</button>
+</div>
+
+<section id="tab-send" class="tab active">
+  <label>File or folder path
+    <input id="send-path" type="text" placeholder="/path/to/file-or-folder">
+  </label>
+  <div class="browse-row">
+    <button id="browse-file-btn" class="secondary" type="button">Browse file...</button>
+    <button id="browse-folder-btn" class="secondary" type="button">Browse folder...</button>
+  </div>
+  <button id="send-btn">Send</button>
+  <div id="send-code" class="code hidden"></div>
+</section>
+
+<section id="tab-receive" class="tab">
+  <label>Pairing code
+    <input id="recv-code" type="text" placeholder="e.g. blitz-banknote-clasp-appliance">
+  </label>
+  <label>Destination folder (blank = ~/Downloads/Wani)
+    <input id="recv-outdir" type="text" placeholder="(optional)">
+  </label>
+  <div class="browse-row">
+    <button id="browse-outdir-btn" class="secondary" type="button">Browse...</button>
+  </div>
+  <button id="recv-btn">Receive</button>
+</section>
+
+<div id="status"></div>
+<div id="progress-wrap" class="hidden">
+  <div class="progress-label" id="progress-label"></div>
+  <progress id="progress-bar" value="0" max="100"></progress>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -62,3 +62,27 @@ func ValidateCode(code string) bool {
 	}
 	return true
 }
+
+// ValidateNameplate reports whether s is a well-formed nameplate: a short,
+// non-empty run of ASCII digits. This is all the server ever sees of a
+// pairing code — the words are generated and checked only by the clients.
+func ValidateNameplate(s string) bool {
+	if s == "" || len(s) > 6 {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// SplitCode splits a full pairing code "<nameplate>-w1-w2-w3-w4" into its
+// nameplate and the remaining word portion. If code has no "-", words is "".
+func SplitCode(code string) (nameplate, words string) {
+	if i := strings.IndexByte(code, '-'); i >= 0 {
+		return code[:i], code[i+1:]
+	}
+	return code, ""
+}

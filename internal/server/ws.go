@@ -59,25 +59,24 @@ func (s *Server) dispatch(conn *websocket.Conn, msg protocol.SignalMessage) erro
 	}
 }
 
-// handleCreateSession generates a pairing code, stores the sender, and sends session_created.
+// handleCreateSession allocates a nameplate, stores the sender under it, and
+// sends session_created. The nameplate is all the server ever learns of the
+// pairing code — the 4 words are generated and known only by the clients.
 func (s *Server) handleCreateSession(conn *websocket.Conn) error {
-	code, err := protocol.GenerateCode(4)
-	if err != nil {
-		return fmt.Errorf("server: generate code: %w", err)
-	}
-	s.store.CreateSender(code, conn)
+	nameplate, _ := s.store.CreateSender(conn)
 	return conn.WriteJSON(protocol.SignalMessage{
 		Type: protocol.MsgSessionCreated,
-		Code: code,
+		Code: nameplate,
 	})
 }
 
 // handleJoinSession attaches the receiver to an existing session and notifies both peers.
+// code here is just the nameplate — the client strips the words before sending it.
 func (s *Server) handleJoinSession(conn *websocket.Conn, code string) error {
 	if code == "" {
 		return fmt.Errorf("join_session: missing code")
 	}
-	if !protocol.ValidateCode(code) {
+	if !protocol.ValidateNameplate(code) {
 		return fmt.Errorf("join_session: invalid code format")
 	}
 	session, ok := s.store.AddReceiver(code, conn)

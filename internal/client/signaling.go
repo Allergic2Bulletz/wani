@@ -44,7 +44,9 @@ func (sc *SignalingClient) Ping() error {
 }
 
 // CreateSession asks the server to create a new session.
-// Returns the 4-word pairing code assigned by the server.
+// The server assigns a short nameplate; this appends 4 words generated
+// locally with crypto/rand and returns the full pairing code
+// "<nameplate>-w1-w2-w3-w4". The server never sees the words.
 func (sc *SignalingClient) CreateSession() (string, error) {
 	if err := sc.conn.WriteJSON(protocol.SignalMessage{Type: protocol.MsgCreateSession}); err != nil {
 		return "", fmt.Errorf("signaling.CreateSession: send: %w", err)
@@ -54,17 +56,24 @@ func (sc *SignalingClient) CreateSession() (string, error) {
 		return "", fmt.Errorf("signaling.CreateSession: %w", err)
 	}
 	if msg.Code == "" {
-		return "", fmt.Errorf("signaling.CreateSession: server returned empty code")
+		return "", fmt.Errorf("signaling.CreateSession: server returned empty nameplate")
 	}
-	return msg.Code, nil
+	words, err := protocol.GenerateCode(4)
+	if err != nil {
+		return "", fmt.Errorf("signaling.CreateSession: generate words: %w", err)
+	}
+	return msg.Code + "-" + words, nil
 }
 
-// JoinSession asks the server to join an existing session identified by code.
+// JoinSession asks the server to join an existing session identified by the
+// full pairing code. Only the nameplate portion is sent over the wire — the
+// server never learns the words that make up the rest of the code.
 // Blocks until the server confirms both peers are connected (session_ready).
 func (sc *SignalingClient) JoinSession(code string) error {
+	nameplate, _ := protocol.SplitCode(code)
 	if err := sc.conn.WriteJSON(protocol.SignalMessage{
 		Type: protocol.MsgJoinSession,
-		Code: code,
+		Code: nameplate,
 	}); err != nil {
 		return fmt.Errorf("signaling.JoinSession: send: %w", err)
 	}
@@ -90,10 +99,24 @@ func (sc *SignalingClient) WaitForPeer(ctx context.Context) error {
 	return nil
 }
 
+// withDeadline sets the connection's read deadline from ctx (if it has one)
+// for the duration of fn, so a non-responsive peer times out instead of
+// blocking a read forever — e.g. if the other side bails out mid-handshake
+// after a wrong pairing code, there's otherwise nothing to unblock this side.
+func (sc *SignalingClient) withDeadline(ctx context.Context, fn func() error) error {
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := sc.conn.SetReadDeadline(deadline); err != nil {
+			return fmt.Errorf("set deadline: %w", err)
+		}
+		defer sc.conn.SetReadDeadline(time.Time{}) //nolint:errcheck
+	}
+	return fn()
+}
+
 // ExchangeSPAKE2 runs the full SPAKE2 handshake for id over the relay channel.
 // The send/recv closures are wired to relay messages on this connection.
 // After ExchangeSPAKE2 returns nil, id.SharedSecret() is available.
-func (sc *SignalingClient) ExchangeSPAKE2(id *identity.EphemeralIdentity) error {
+func (sc *SignalingClient) ExchangeSPAKE2(ctx context.Context, id *identity.EphemeralIdentity) error {
 	send := func(payload []byte) error {
 		return sc.conn.WriteJSON(protocol.SignalMessage{
 			Type:    protocol.MsgRelay,
@@ -107,7 +130,10 @@ func (sc *SignalingClient) ExchangeSPAKE2(id *identity.EphemeralIdentity) error 
 		}
 		return msg.Payload, nil
 	}
-	if err := id.RunExchange(send, recv); err != nil {
+	err := sc.withDeadline(ctx, func() error {
+		return id.RunExchange(send, recv)
+	})
+	if err != nil {
 		return fmt.Errorf("signaling.ExchangeSPAKE2: %w", err)
 	}
 	return nil
@@ -115,7 +141,7 @@ func (sc *SignalingClient) ExchangeSPAKE2(id *identity.EphemeralIdentity) error 
 
 // PingPong is called by the sender after a successful SPAKE2 exchange.
 // It sends an HMAC-SHA256(K, "wani-ping") and verifies the receiver's pong.
-func (sc *SignalingClient) PingPong(id *identity.EphemeralIdentity) error {
+func (sc *SignalingClient) PingPong(ctx context.Context, id *identity.EphemeralIdentity) error {
 	key := id.SharedSecret()
 	ping := computeHMAC(key, "wani-ping")
 	if err := sc.conn.WriteJSON(protocol.SignalMessage{
@@ -124,7 +150,12 @@ func (sc *SignalingClient) PingPong(id *identity.EphemeralIdentity) error {
 	}); err != nil {
 		return fmt.Errorf("signaling.PingPong: send ping: %w", err)
 	}
-	msg, err := sc.readUntil(protocol.MsgRelay)
+	var msg protocol.SignalMessage
+	err := sc.withDeadline(ctx, func() error {
+		m, err := sc.readUntil(protocol.MsgRelay)
+		msg = m
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("signaling.PingPong: recv pong: %w", err)
 	}
@@ -137,9 +168,14 @@ func (sc *SignalingClient) PingPong(id *identity.EphemeralIdentity) error {
 
 // WaitAndPong is called by the receiver after a successful SPAKE2 exchange.
 // It verifies the sender's ping and responds with the matching pong HMAC.
-func (sc *SignalingClient) WaitAndPong(id *identity.EphemeralIdentity) error {
+func (sc *SignalingClient) WaitAndPong(ctx context.Context, id *identity.EphemeralIdentity) error {
 	key := id.SharedSecret()
-	msg, err := sc.readUntil(protocol.MsgRelay)
+	var msg protocol.SignalMessage
+	err := sc.withDeadline(ctx, func() error {
+		m, err := sc.readUntil(protocol.MsgRelay)
+		msg = m
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("signaling.WaitAndPong: recv ping: %w", err)
 	}
