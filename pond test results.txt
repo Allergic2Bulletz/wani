@@ -1,0 +1,33 @@
+PS D:\Documents\School Documents\CS 405 Software Business\Projects\wani-mvp> .\wani-client.exe -server ws://localhost:8080/ws -data .\host-data pond create -name "Test Pond"
+Created pond "Test Pond"
+Pond ID: 85dda67085cc5d4668ca528790a265f5322e6653af6e4b6b613592a62032a064
+PS D:\Documents\School Documents\CS 405 Software Business\Projects\wani-mvp> .\wani-client.exe -server ws://localhost:8080/ws -data .\host-data pond serve
+wani-client: pond serve: pond.Open: multiple hosted ponds found under host-data\ponds; the MVP supports only one
+
+# Deleted old pond file manually
+
+PS D:\Documents\School Documents\CS 405 Software Business\Projects\wani-mvp> .\wani-client.exe -server ws://localhost:8080/ws -data .\host-data pond serve
+Serving pond "Test Pond" (85dda67085cc5d4668ca528790a265f5322e6653af6e4b6b613592a62032a064)
+Registered pond 85dda67085cc5d4668ca528790a265f5322e6653af6e4b6b613592a62032a064 — online
+
+PS D:\Documents\School Documents\CS 405 Software Business\Projects\wani-mvp> .\wani-client.exe -server ws://localhost:8080/ws -data .\host-data pond invite
+Invite code: 1-coffee-contusion-antibody-commence
+(valid 24h, single use)
+
+# That last command was a little slow, wondered if it was hanging before it printed the code.
+
+PS C:\Users\sikes\Downloads\Test Folder> .\wani-client.exe -server ws://localhost:8080/ws -data .\member-data pond join -name Alice 1-coffee-contusion-antibody-commence
+2026/12/05 20:29:08 connection doesn't allow setting of receive buffer size. Not a *net.UDPConn?. See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.
+Joined pond "Test Pond"
+Pond ID: 85dda67085cc5d4668ca528790a265f5322e6653af6e4b6b613592a62032a064
+Your member ID: 8f3aa16d74c62ed16d1410936d866b12f8f33a2c0567e7cc31168b864c7837b9
+Display name: Alice
+
+PS C:\Users\sikes\Downloads\Test Folder> .\wani-client.exe -server ws://localhost:8080/ws -data .\member-data pond hello 85dda67085cc5d4668ca528790a265f5322e6653af6e4b6b613592a62032a064
+2026/12/05 20:30:00 connection doesn't allow setting of receive buffer size. Not a *net.UDPConn?. See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.
+Hello from the pond!
+Member ID: 8f3aa16d74c62ed16d1410936d866b12f8f33a2c0567e7cc31168b864c7837b9
+Display name: Alice
+Admin: false
+Inbox: 0 item(s)
+

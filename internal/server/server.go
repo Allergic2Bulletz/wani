@@ -12,6 +12,7 @@ type Server struct {
 	addr  string
 	mux   *http.ServeMux
 	store *SessionStore
+	ponds *PondRegistry
 }
 
 // New creates a Server listening on addr and registers all handlers.
@@ -19,7 +20,7 @@ type Server struct {
 func New(ctx context.Context, addr string) *Server {
 	mux := http.NewServeMux()
 	store := NewSessionStore()
-	s := &Server{addr: addr, mux: mux, store: store}
+	s := &Server{addr: addr, mux: mux, store: store, ponds: NewPondRegistry()}
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/ws", s.handleWS)
 	store.StartCleanup(ctx)

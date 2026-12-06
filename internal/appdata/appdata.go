@@ -26,3 +26,15 @@ func Dir(override string) (string, error) {
 	}
 	return dir, nil
 }
+
+// DeviceKeyPath returns where this device's persistent Ed25519 key lives
+// within dataDir.
+func DeviceKeyPath(dataDir string) string {
+	return filepath.Join(dataDir, "device_key")
+}
+
+// PondsJSONPath returns where the list of ponds this device has joined (as
+// a member, not a host) is recorded within dataDir.
+func PondsJSONPath(dataDir string) string {
+	return filepath.Join(dataDir, "ponds.json")
+}

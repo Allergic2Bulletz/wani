@@ -10,8 +10,11 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/Allergic2Bulletz/wani/internal/appdata"
 	"github.com/Allergic2Bulletz/wani/internal/client"
 	"github.com/Allergic2Bulletz/wani/internal/gui"
+	"github.com/Allergic2Bulletz/wani/internal/identity"
+	"github.com/Allergic2Bulletz/wani/internal/pond"
 	"github.com/Allergic2Bulletz/wani/internal/protocol"
 	"github.com/schollz/progressbar/v3"
 )
@@ -50,6 +53,8 @@ func run() error {
 		return runSend(args[1:])
 	case "receive":
 		return runReceive(args[1:])
+	case "pond":
+		return runPond(args[1:])
 	case "help", "-h", "--help":
 		printUsage()
 		return nil
@@ -69,6 +74,11 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  send <path>          — send file or directory")
 	fmt.Fprintln(os.Stderr, "  receive <code>       — receive transfer")
 	fmt.Fprintln(os.Stderr, "  receive -out <dir> <code>")
+	fmt.Fprintln(os.Stderr, "  pond create -name <name>      — create and host a new pond")
+	fmt.Fprintln(os.Stderr, "  pond serve                    — run the hosted pond (stays running)")
+	fmt.Fprintln(os.Stderr, "  pond invite                   — create a one-time invite code")
+	fmt.Fprintln(os.Stderr, "  pond join <code> -name <you>  — join a pond via an invite code")
+	fmt.Fprintln(os.Stderr, "  pond hello <pondID>           — reconnect and say hello to a joined pond")
 }
 
 // runGUI starts the localhost GUI server, opens it in the default browser,
@@ -247,4 +257,187 @@ func runReceive(args []string) error {
 		fmt.Fprintln(os.Stderr, "\nSender disconnected. Progress saved. Ask the sender to restart, then re-run receive with a new code.")
 	}
 	return err
+}
+
+func runPond(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("pond: missing subcommand\nusage: wani-client pond <create|serve|invite|join|hello> [args]")
+	}
+	switch args[0] {
+	case "create":
+		return runPondCreate(args[1:])
+	case "serve":
+		return runPondServe(args[1:])
+	case "invite":
+		return runPondInvite(args[1:])
+	case "join":
+		return runPondJoin(args[1:])
+	case "hello":
+		return runPondHello(args[1:])
+	default:
+		return fmt.Errorf("pond: unknown subcommand: %s", args[0])
+	}
+}
+
+func runPondCreate(args []string) error {
+	fs := flag.NewFlagSet("pond create", flag.ContinueOnError)
+	name := fs.String("name", "", "pond name")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" {
+		return fmt.Errorf("pond create: -name is required")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond create: %w", err)
+	}
+	owner, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dir))
+	if err != nil {
+		return fmt.Errorf("pond create: %w", err)
+	}
+
+	p, err := pond.Create(dir, *name, pond.DefaultSettings(), owner)
+	if err != nil {
+		return fmt.Errorf("pond create: %w", err)
+	}
+	defer p.Store.Close()
+
+	fmt.Printf("Created pond %q\nPond ID: %s\n", p.Name, p.ID())
+	return nil
+}
+
+func runPondServe(args []string) error {
+	fs := flag.NewFlagSet("pond serve", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond serve: %w", err)
+	}
+	p, err := pond.Open(dir)
+	if err != nil {
+		return fmt.Errorf("pond serve: %w", err)
+	}
+	defer p.Store.Close()
+
+	fmt.Printf("Serving pond %q (%s)\n", p.Name, p.ID())
+
+	host := pond.NewHost(p, *serverURL, pond.HostEvents{
+		OnStatus: func(s string) { fmt.Println(s) },
+		OnError:  func(err error) { fmt.Fprintln(os.Stderr, "error:", err) },
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	go func() {
+		<-sigCh
+		fmt.Println("Shutting down...")
+		cancel()
+	}()
+
+	_ = host.Run(ctx) // only ever returns via our own cancel() above
+	return nil
+}
+
+func runPondInvite(args []string) error {
+	fs := flag.NewFlagSet("pond invite", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+	p, err := pond.Open(dir)
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+	defer p.Store.Close()
+	owner, err := identity.LoadOrCreateDeviceKey(appdata.DeviceKeyPath(dir))
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sc, err := client.Connect(ctx, *serverURL)
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+	defer sc.Close()
+
+	nameplate, err := sc.PondInviteCreate(p.ID())
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+	words, err := protocol.GenerateCode(4)
+	if err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+	fullCode := nameplate + "-" + words
+
+	if err := p.Store.CreateInvite(nameplate, fullCode, owner.Fingerprint(), 24*time.Hour); err != nil {
+		return fmt.Errorf("pond invite: %w", err)
+	}
+
+	fmt.Printf("Invite code: %s\n(valid 24h, single use)\n", fullCode)
+	return nil
+}
+
+func runPondJoin(args []string) error {
+	fs := flag.NewFlagSet("pond join", flag.ContinueOnError)
+	name := fs.String("name", "", "display name to use in this pond")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond join: missing invite code\nusage: wani-client pond join <code> -name <you>")
+	}
+	if *name == "" {
+		return fmt.Errorf("pond join: -name is required")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond join: %w", err)
+	}
+
+	info, err := client.JoinPond(context.Background(), *serverURL, fs.Arg(0), *name, dir)
+	if err != nil {
+		return fmt.Errorf("pond join: %w", err)
+	}
+
+	fmt.Printf("Joined pond %q\nPond ID: %s\nYour member ID: %s\nDisplay name: %s\n",
+		info.PondName, info.PondID, info.MyMemberID, info.DisplayName)
+	return nil
+}
+
+func runPondHello(args []string) error {
+	fs := flag.NewFlagSet("pond hello", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("pond hello: missing pond ID\nusage: wani-client pond hello <pondID>")
+	}
+
+	dir, err := appdata.Dir(*dataDir)
+	if err != nil {
+		return fmt.Errorf("pond hello: %w", err)
+	}
+
+	resp, err := client.ConnectPond(context.Background(), *serverURL, fs.Arg(0), dir)
+	if err != nil {
+		return fmt.Errorf("pond hello: %w", err)
+	}
+
+	fmt.Printf("Hello from the pond!\nMember ID: %s\nDisplay name: %s\nAdmin: %v\nInbox: %d item(s)\n",
+		resp.MemberID, resp.DisplayName, resp.IsAdmin, resp.InboxCount)
+	return nil
 }

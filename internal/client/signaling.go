@@ -83,6 +83,65 @@ func (sc *SignalingClient) JoinSession(code string) error {
 	return nil
 }
 
+// PondRegister registers this connection as the long-lived control
+// connection for pondID. Call once, then call ReadPondIncoming in a loop.
+func (sc *SignalingClient) PondRegister(pondID string) error {
+	if err := sc.conn.WriteJSON(protocol.SignalMessage{
+		Type: protocol.MsgPondRegister,
+		Code: pondID,
+	}); err != nil {
+		return fmt.Errorf("signaling.PondRegister: send: %w", err)
+	}
+	if _, err := sc.readUntil(protocol.MsgPondRegistered); err != nil {
+		return fmt.Errorf("signaling.PondRegister: %w", err)
+	}
+	return nil
+}
+
+// ReadPondIncoming blocks until the server pushes a pond_incoming
+// notification on this (control) connection — a member wants in.
+func (sc *SignalingClient) ReadPondIncoming() (sessionCode, kind, nameplate string, err error) {
+	msg, err := sc.readUntil(protocol.MsgPondIncoming)
+	if err != nil {
+		return "", "", "", fmt.Errorf("signaling.ReadPondIncoming: %w", err)
+	}
+	return msg.Code, msg.Kind, msg.Nameplate, nil
+}
+
+// PondInviteCreate asks the server for a new invite nameplate for pondID,
+// which must currently be registered (online).
+func (sc *SignalingClient) PondInviteCreate(pondID string) (string, error) {
+	if err := sc.conn.WriteJSON(protocol.SignalMessage{
+		Type: protocol.MsgPondInviteCreate,
+		Code: pondID,
+	}); err != nil {
+		return "", fmt.Errorf("signaling.PondInviteCreate: send: %w", err)
+	}
+	msg, err := sc.readUntil(protocol.MsgPondInviteCreated)
+	if err != nil {
+		return "", fmt.Errorf("signaling.PondInviteCreate: %w", err)
+	}
+	return msg.Code, nil
+}
+
+// PondConnect asks the server to route this connection to a pond, by either
+// its pond ID (reconnecting known member) or an invite nameplate (first
+// join). Returns the ad-hoc session code to use for the ICE/QUIC setup that
+// follows — the same mechanics as a regular transfer session.
+func (sc *SignalingClient) PondConnect(code string) (string, error) {
+	if err := sc.conn.WriteJSON(protocol.SignalMessage{
+		Type: protocol.MsgPondConnect,
+		Code: code,
+	}); err != nil {
+		return "", fmt.Errorf("signaling.PondConnect: send: %w", err)
+	}
+	msg, err := sc.readUntil(protocol.MsgSessionCreated)
+	if err != nil {
+		return "", fmt.Errorf("signaling.PondConnect: %w", err)
+	}
+	return msg.Code, nil
+}
+
 // WaitForPeer blocks until the server notifies this client that the peer has
 // joined (session_ready). ctx controls how long to wait; cancel it to abort.
 // Called by the sender after CreateSession.

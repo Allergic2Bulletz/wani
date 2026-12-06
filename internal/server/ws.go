@@ -54,6 +54,12 @@ func (s *Server) dispatch(conn *websocket.Conn, msg protocol.SignalMessage) erro
 	case protocol.MsgICECredentials:
 		// Relay ICE credentials opaquely — server does not inspect ufrag/pwd.
 		return s.handleRelay(conn, protocol.MsgICECredentials, msg.Payload)
+	case protocol.MsgPondRegister:
+		return s.handlePondRegister(conn, msg.Code)
+	case protocol.MsgPondInviteCreate:
+		return s.handlePondInviteCreate(conn, msg.Code)
+	case protocol.MsgPondConnect:
+		return s.handlePondConnect(conn, msg.Code)
 	default:
 		return fmt.Errorf("unknown message type: %q", msg.Type)
 	}
@@ -93,6 +99,84 @@ func (s *Server) handleJoinSession(conn *websocket.Conn, code string) error {
 	return nil
 }
 
+// handlePondRegister makes conn the control connection for pondID. Last
+// registration wins — see PondRegistry.Register for why that's safe.
+func (s *Server) handlePondRegister(conn *websocket.Conn, pondID string) error {
+	if pondID == "" {
+		return fmt.Errorf("pond_register: missing code")
+	}
+	s.ponds.Register(pondID, conn)
+	return conn.WriteJSON(protocol.SignalMessage{Type: protocol.MsgPondRegistered})
+}
+
+// handlePondInviteCreate allocates an invite nameplate for the pond
+// for pondID, which must currently be online. This deliberately doesn't
+// require conn to be pondID's own control connection — `pond invite` is a
+// separate one-shot CLI command from `pond serve`, run as its own process.
+// That's safe: the invite's 4 words are generated and stored by the real
+// pond itself (in its own database, not here), so a nameplate requested by
+// anyone other than the real pond's admin just won't match anything when a
+// join is attempted — same denial-of-service-only risk already accepted for
+// pond_register squatting, no actual join is possible without the words.
+func (s *Server) handlePondInviteCreate(conn *websocket.Conn, pondID string) error {
+	if pondID == "" {
+		return fmt.Errorf("pond_invite_create: missing code")
+	}
+	if _, online := s.ponds.Lookup(pondID); !online {
+		return fmt.Errorf("pond_offline")
+	}
+	nameplate := s.ponds.CreateInvite(pondID)
+	return conn.WriteJSON(protocol.SignalMessage{
+		Type: protocol.MsgPondInviteCreated,
+		Code: nameplate,
+	})
+}
+
+// handlePondConnect routes a member to a pond, reusing the regular 1:1
+// session machinery: the member becomes the "sender" side of an ad-hoc
+// session, and pond_incoming tells the pond's control connection to open a
+// new connection and join_session with that same code — from there ICE,
+// QUIC, and relay all work exactly as they do for a normal transfer.
+func (s *Server) handlePondConnect(conn *websocket.Conn, code string) error {
+	if code == "" {
+		return fmt.Errorf("pond_connect: missing code")
+	}
+
+	kind := protocol.PondKindMember
+	nameplate := ""
+	pondConn, ok := s.ponds.Lookup(code)
+	if !ok {
+		// Not a live pond ID directly; try it as an invite nameplate.
+		pondID, invOK := s.ponds.LookupInvite(code)
+		if !invOK {
+			return fmt.Errorf("pond_connect: invalid or expired code")
+		}
+		kind = protocol.PondKindInvite
+		nameplate = code
+		pondConn, ok = s.ponds.Lookup(pondID)
+		if !ok {
+			return fmt.Errorf("pond_offline")
+		}
+	}
+
+	sessionCode, _ := s.store.CreateSender(conn)
+	if err := conn.WriteJSON(protocol.SignalMessage{
+		Type: protocol.MsgSessionCreated,
+		Code: sessionCode,
+	}); err != nil {
+		return fmt.Errorf("pond_connect: notify member: %w", err)
+	}
+	if err := pondConn.WriteJSON(protocol.SignalMessage{
+		Type:      protocol.MsgPondIncoming,
+		Code:      sessionCode,
+		Kind:      kind,
+		Nameplate: nameplate,
+	}); err != nil {
+		return fmt.Errorf("pond_connect: notify pond: %w", err)
+	}
+	return nil
+}
+
 // handleRelay forwards a message to the other peer in the session, preserving the original message type.
 func (s *Server) handleRelay(conn *websocket.Conn, msgType string, payload []byte) error {
 	_, session, side, ok := s.store.Lookup(conn)
@@ -115,8 +199,13 @@ func (s *Server) handleRelay(conn *websocket.Conn, msgType string, payload []byt
 
 // cleanupConn handles a WebSocket disconnection based on which side left.
 // If the receiver disconnects the session enters dormancy (receiver may rejoin).
-// If the sender disconnects the entire session is deleted.
+// If the sender disconnects the entire session is deleted. A pond's control
+// connection dropping just unregisters it — members then see pond_offline.
 func (s *Server) cleanupConn(conn *websocket.Conn) {
+	if _, ok := s.ponds.PondIDForConn(conn); ok {
+		s.ponds.Unregister(conn)
+		return
+	}
 	code, _, side, ok := s.store.Lookup(conn)
 	if !ok {
 		return

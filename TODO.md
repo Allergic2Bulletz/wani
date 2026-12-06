@@ -39,3 +39,5 @@ Today the signaling server is reached over plain `ws://`. This is unrelated to t
 
 ### Portable vs Global
 If we make an installer, or on the first run of the app, decide whether to store stuff in the same folder as the executable or in somewhere like "Roaming"
+
+### Set alternate directories/drives for Pond storage
